@@ -326,6 +326,19 @@ private:
         ParamCache paramCache(eosRegionIdx);
         paramCache.updatePhase(seeded, rootIdx);
 
+        // The cubic-plus-association equation has no closed form. Its root
+        // has the lower Gibbs energy whatever rootIdx is.
+        if constexpr (requires(unsigned region) { FluidSystem::cpa(region); }) {
+            if (FluidSystem::cpa(eosRegionIdx) != nullptr) {
+                Eval1 sumLnPhi = 0.0;
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    sumLnPhi += seeded.moleFraction(rootIdx, compIdx)
+                              * paramCache.lnFugacityCoefficient(rootIdx, compIdx);
+                }
+                return sumLnPhi;
+            }
+        }
+
         const Eval1& T = seeded.temperature(rootIdx);
         const Eval1& p = seeded.pressure(rootIdx);
         const Eval1 A = paramCache.A(rootIdx);

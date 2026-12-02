@@ -45,16 +45,22 @@ public:
         return 0.457235529;
     }
 
+    //! The slope \f$m\f$ of \f$\sqrt{\alpha} = 1 + m (1 - \sqrt{T_r})\f$
+    //! for an acentric factor, with the modified correlation above 0.49.
+    static Scalar alphaSlope(Scalar omega, bool modified)
+    {
+        if (!modified || omega <= 0.49)
+            return 0.37464 + omega * (1.54226 + omega * (-0.26992));
+        else
+            return 0.379642 + omega * (1.48503 + omega * (-0.164423 + omega * 0.016666));
+    }
+
     static Scalar calcOmegaA(Scalar temperature, unsigned compIdx, unsigned eosRegionIdx,
                              bool modified)
     {
         Scalar Tr = temperature / FluidSystem::criticalTemperature(compIdx, eosRegionIdx);
         Scalar omega = FluidSystem::acentricFactor(compIdx, eosRegionIdx);
-        Scalar f_omega;
-        if (!modified || omega <= 0.49)
-            f_omega = 0.37464 + omega * (1.54226 + omega * (-0.26992));
-        else
-            f_omega = 0.379642 + omega * (1.48503 + omega * (-0.164423 + omega * 0.016666));
+        Scalar f_omega = alphaSlope(omega, modified);
         Valgrind::CheckDefined(f_omega);
 
         Scalar tmp = 1 + f_omega*(1 - sqrt(Tr));

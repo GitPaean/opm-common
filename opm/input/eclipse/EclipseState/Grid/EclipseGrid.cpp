@@ -35,6 +35,7 @@
 #include <opm/io/eclipse/EclOutput.hpp>
 #include <opm/io/eclipse/PaddedOutputString.hpp>
 
+#include <opm/input/eclipse/EclipseState/Grid/Box.hpp>
 #include <opm/input/eclipse/EclipseState/Grid/LgrCollection.hpp>
 #include <opm/input/eclipse/EclipseState/Grid/FieldProps.hpp>
 #include <opm/input/eclipse/EclipseState/Grid/NNC.hpp>
@@ -48,10 +49,13 @@
 #include <opm/input/eclipse/Deck/DeckItem.hpp>
 #include <opm/input/eclipse/Deck/DeckKeyword.hpp>
 #include <opm/input/eclipse/Deck/DeckRecord.hpp>
+#include <opm/input/eclipse/Deck/value_status.hpp>
 
 #include <opm/input/eclipse/Parser/ParserKeywords/A.hpp>
+#include <opm/input/eclipse/Parser/ParserKeywords/B.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/C.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/D.hpp>
+#include <opm/input/eclipse/Parser/ParserKeywords/E.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/G.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/I.hpp>
 #include <opm/input/eclipse/Parser/ParserKeywords/M.hpp>
@@ -139,6 +143,97 @@ std::vector<double> stackFractureLayers(const std::vector<double>& matrixZcorn,
     }
 
     return zcorn;
+}
+
+// The depths that TOPS gives, and which cells it gives. TOPS gives one value
+// for each cell of its input box: the whole grid, or the cells of a BOX. A
+// dual-porosity run with DPGRID may give TOPS for the matrix layers, the upper
+// half, only. TOPS must give every cell of the top layer.
+std::pair<std::vector<double>, std::vector<bool>>
+givenTops(const std::array<int, 3>& dims, const Deck& deck)
+{
+    const GridDims gridDims(dims);
+    Box box(gridDims,
+            [](const std::size_t) { return true; },
+            [](const std::size_t globalIndex) { return globalIndex; });
+
+    const bool matrixHalf = (dims[2] % 2 == 0)
+        && deck.hasKeyword<ParserKeywords::DPGRID>()
+        && (deck.hasKeyword<ParserKeywords::DUALPORO>() ||
+            deck.hasKeyword<ParserKeywords::DUALPERM>());
+
+    std::vector<double> depth(gridDims.getCartesianSize());
+    std::vector<bool> given(depth.size(), false);
+
+    const auto read = [&](const auto& keywords) {
+        for (const auto& keyword : keywords) {
+            if (keyword.name() == ParserKeywords::BOX::keywordName) {
+                box.update(keyword.getRecord(0));
+            }
+            else if (keyword.name() == ParserKeywords::ENDBOX::keywordName) {
+                box.reset();
+            }
+            else if (keyword.name() == ParserKeywords::TOPS::keywordName) {
+                const auto& values = keyword.getSIDoubleData();
+                const auto& status = keyword.getValueStatus();
+                const auto& cells = box.global_index_list();
+                const bool upperHalf = matrixHalf && box.isGlobal()
+                    && (2 * values.size() == cells.size());
+
+                if ((values.size() != cells.size()) && !upperHalf) {
+                    const auto count = fmt::format("{} value{}", values.size(),
+                                                   (values.size() == 1) ? "" : "s");
+                    auto msg = box.isGlobal()
+                        ? fmt::format("TOPS gives {} for the {} cells of the grid",
+                                      count, cells.size())
+                        : fmt::format("TOPS gives {} for the {} cells of BOX {} {} {} {} {} {}",
+                                      count, cells.size(),
+                                      box.I1() + 1, box.I2() + 1, box.J1() + 1,
+                                      box.J2() + 1, box.K1() + 1, box.K2() + 1);
+                    if (matrixHalf && box.isGlobal()) {
+                        msg += fmt::format(", or {} for the matrix layers with DPGRID",
+                                           cells.size() / 2);
+                    }
+                    msg += ".\nTOPS takes one value for each cell of its input box.";
+                    if (box.isGlobal()) {
+                        msg += fmt::format(" To give the top layer only, put TOPS "
+                                           "inside BOX 1 {} 1 {} 1 1 / ... ENDBOX.",
+                                           dims[0], dims[1]);
+                    }
+                    throw OpmInputError(msg, keyword.location());
+                }
+
+                for (const auto& cell : cells) {
+                    if ((cell.data_index < values.size()) &&
+                        value::has_value(status[cell.data_index]))
+                    {
+                        depth[cell.global_index] = values[cell.data_index];
+                        given[cell.global_index] = true;
+                    }
+                }
+            }
+        }
+    };
+
+    // A deck without section keywords has no GRID section: read all of it.
+    if (DeckSection::hasGRID(deck)) {
+        read(GRIDSection(deck));
+    }
+    else {
+        read(deck);
+    }
+
+    const auto area = gridDims.getNX() * gridDims.getNY();
+    const auto missing = std::find(given.begin(), given.begin() + area, false);
+    if (missing != given.begin() + area) {
+        const auto cell = static_cast<std::size_t>(missing - given.begin());
+        throw OpmInputError(fmt::format("TOPS gives no depth for cell ({},{},1) of the top layer.\n"
+                                        "TOPS must give every cell of the top layer.",
+                                        cell % gridDims.getNX() + 1, cell / gridDims.getNX() + 1),
+                            deck.get<ParserKeywords::TOPS>().back().location());
+    }
+
+    return { std::move(depth), std::move(given) };
 }
 
 }
@@ -1360,7 +1455,6 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
 
         const std::vector<double>& drv     = deck.get<ParserKeywords::DRV>().back().getSIDoubleData();
         const std::vector<double>& dthetav = deck.get<ParserKeywords::DTHETAV>().back().getSIDoubleData();
-        const std::vector<double>& tops    = deck.get<ParserKeywords::TOPS>().back().getSIDoubleData();
         OpmLog::info(fmt::format("\nCreating {} grid from keywords DRV, DTHETAV, DZV and TOPS", kind));
 
         if (drv.size() != this->getNX())
@@ -1386,8 +1480,13 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
                 std::fill_n(dz.begin() + k*area, area, dzv[k]);
         }
 
-        if (tops.size() != (this->getNX() * this->getNY()))
-            throw std::invalid_argument("TOPS keyword should have exactly " + std::to_string( this->getNX() * this->getNY() ) + " elements");
+        // The layers below the top layer take their depths from DZ.
+        const auto [given_tops, given] = givenTops(this->getNXYZ(), deck);
+        if (std::find(given.begin() + area, given.end(), true) != given.end())
+            throw OpmInputError("TOPS gives depths below the top layer.\nA " + kind
+                                + " grid takes TOPS for the top layer only.",
+                                deck.get<ParserKeywords::TOPS>().back().location());
+        const std::vector<double> tops(given_tops.begin(), given_tops.begin() + area);
 
         {
             double total_angle = std::accumulate(dthetav.begin(), dthetav.end(), 0.0);
@@ -1681,32 +1780,23 @@ EclipseGrid::EclipseGrid(const Deck& deck, const int * actnum)
     {
         std::size_t volume = dims[0] * dims[1] * dims[2];
         std::size_t area = dims[0] * dims[1];
-        const auto& TOPSKeyWord = deck.get<ParserKeywords::TOPS>().back();
-        std::vector<double> TOPS = TOPSKeyWord.getSIDoubleData();
+        auto [TOPS, given] = givenTops(dims, deck);
 
-        if (TOPS.size() >= area) {
-            std::size_t initialTOPSize = TOPS.size();
-            TOPS.resize( volume );
+        // A cell that TOPS does not give starts at the bottom of the cell above.
+        for (std::size_t targetIndex = area; targetIndex < volume; targetIndex++) {
+            std::size_t sourceIndex = targetIndex - area;
+            double nextValue = TOPS[sourceIndex] + DZ[sourceIndex];
 
-            for (std::size_t targetIndex = area; targetIndex < volume; targetIndex++) {
-                std::size_t sourceIndex = targetIndex - area;
-                double nextValue = TOPS[sourceIndex] + DZ[sourceIndex];
-
-                if (targetIndex >= initialTOPSize)
+            if (!given[targetIndex])
+                TOPS[targetIndex] = nextValue;
+            else {
+                constexpr double z_tolerance = 1e-6;
+                if (std::abs(nextValue - TOPS[targetIndex]) < z_tolerance)
                     TOPS[targetIndex] = nextValue;
-                else {
-                    constexpr double z_tolerance = 1e-6;
-                    if (std::abs(nextValue - TOPS[targetIndex]) < z_tolerance)
-                        TOPS[targetIndex] = nextValue;
-                }
-
             }
         }
 
-        if (TOPS.size() != volume)
-            throw std::invalid_argument("TOPS size mismatch");
-
-        return TOPS;
+        return std::move(TOPS);
     }
 
 std::vector<double> EclipseGrid::createDVector(const std::array<int,3>& dims, std::size_t dim, const std::string& DKey,

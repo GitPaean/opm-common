@@ -51,6 +51,7 @@
 #include <array>
 #include <cstddef>
 #include <iterator>
+#include <numbers>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -659,6 +660,38 @@ namespace {
             }
         }
 
+        if (const auto* kw = getSinglePropsKeyword<Opm::ParserKeywords::CPAHV>(props_section);
+            kw != nullptr)
+        {
+            using KW = Opm::ParserKeywords::CPAHV;
+            std::vector<std::pair<std::size_t, std::size_t>> seen;
+            for (const auto& record : *kw) {
+                CPAProps::PairPolynomial energy;
+                std::tie(energy.first, energy.second) = cpaPair(names, record, *kw, seen);
+                const auto& coefficients = record.getItem<KW::COEFFICIENTS>();
+                if (coefficients.data_size() == 0) {
+                    throw Opm::OpmInputError {
+                        fmt::format("CPAHV gives no coefficients for {} {}",
+                                    names[energy.first], names[energy.second]),
+                        kw->location()
+                    };
+                }
+                const auto same_pair = [&energy](const auto& bic) {
+                    return std::minmax(bic.first, bic.second)
+                        == std::minmax(energy.first, energy.second);
+                };
+                if (std::ranges::any_of(cpa.interaction_coefficients, same_pair)) {
+                    throw Opm::OpmInputError {
+                        fmt::format("CPAHV and CPABIC both give the pair {} {}",
+                                    names[energy.first], names[energy.second]),
+                        kw->location()
+                    };
+                }
+                energy.coefficients = coefficients.getSIDoubleData();
+                cpa.huron_vidal.push_back(std::move(energy));
+            }
+        }
+
         constexpr double angstrom = 1e-10;
         if (const auto* kw = getSinglePropsKeyword<Opm::ParserKeywords::CPAION>(props_section);
             kw != nullptr)
@@ -695,6 +728,35 @@ namespace {
             }
         }
 
+        if (const auto* kw = getSinglePropsKeyword<Opm::ParserKeywords::CPAKIRK>(props_section);
+            kw != nullptr)
+        {
+            using KW = Opm::ParserKeywords::CPAKIRK;
+            constexpr double degree = std::numbers::pi / 180.0;
+            for (const auto& record : *kw) {
+                CPAProps::BondedGFactor bonded;
+                bonded.index = cpaComponentIndex(
+                    names, record.getItem<KW::COMPONENT>().getTrimmedString(0), *kw);
+                const auto& name = names[bonded.index];
+                if (std::ranges::any_of(cpa.bonded_g_factors, [&bonded](const auto& g)
+                                        { return g.index == bonded.index; })) {
+                    throw Opm::OpmInputError {
+                        fmt::format("CPAKIRK repeats the component {}", name), kw->location()
+                    };
+                }
+                if (!self_associates(bonded.index)) {
+                    throw Opm::OpmInputError {
+                        fmt::format("CPAKIRK: the component {} must self-associate", name),
+                        kw->location()
+                    };
+                }
+                bonded.neighbours = record.getItem<KW::NEIGHBOURS>().get<double>(0);
+                bonded.gamma = record.getItem<KW::GAMMA>().get<double>(0) * degree;
+                bonded.theta = record.getItem<KW::THETA>().get<double>(0) * degree;
+                cpa.bonded_g_factors.push_back(bonded);
+            }
+        }
+
         if (const auto* kw = getSinglePropsKeyword<Opm::ParserKeywords::CPADIEL>(props_section);
             kw != nullptr)
         {
@@ -714,11 +776,15 @@ namespace {
                 const double volume = record.getItem<KW::POLARIZABILITY>().get<double>(0);
                 const double dipole = record.getItem<KW::DIPOLE>().get<double>(0);
                 const auto& g_factor = record.getItem<KW::G_FACTOR>();
-                if (volume < 0.0 || dipole < 0.0 || (dipole > 0.0 && g_factor.data_size() == 0)) {
+                const bool bonded = std::ranges::any_of(
+                    cpa.bonded_g_factors,
+                    [&dielectric](const auto& g) { return g.index == dielectric.index; });
+                if (volume < 0.0 || dipole < 0.0
+                    || (dipole > 0.0 && (g_factor.data_size() > 0) == bonded)) {
                     throw Opm::OpmInputError {
                         fmt::format("CPADIEL: the component {} needs a polarizability and a "
                                     "dipole moment that are not negative, and a g-factor "
-                                    "with its dipole moment",
+                                    "with its dipole moment, from G_FACTOR or from CPAKIRK",
                                     name),
                         kw->location()
                     };
@@ -727,6 +793,17 @@ namespace {
                 dielectric.dipole_moment = dipole * debye;
                 dielectric.g_factor = g_factor.getSIDoubleData();
                 cpa.dielectrics.push_back(std::move(dielectric));
+            }
+        }
+
+        for (const auto& bonded : cpa.bonded_g_factors) {
+            if (std::ranges::none_of(cpa.dielectrics, [&bonded](const auto& d)
+                                     { return d.index == bonded.index && d.dipole_moment > 0.0; })) {
+                throw Opm::OpmInputError {
+                    fmt::format("CPAKIRK: the component {} needs a dipole moment in CPADIEL",
+                                names[bonded.index]),
+                    getSinglePropsKeyword<Opm::ParserKeywords::CPAKIRK>(props_section)->location()
+                };
             }
         }
 
@@ -780,6 +857,8 @@ namespace {
             std::pair {"CPABIC"sv,   section.hasKeyword<Opm::ParserKeywords::CPABIC>() },
             std::pair {"CPAION"sv,   section.hasKeyword<Opm::ParserKeywords::CPAION>() },
             std::pair {"CPADIEL"sv,  section.hasKeyword<Opm::ParserKeywords::CPADIEL>() },
+            std::pair {"CPAHV"sv,    section.hasKeyword<Opm::ParserKeywords::CPAHV>() },
+            std::pair {"CPAKIRK"sv,  section.hasKeyword<Opm::ParserKeywords::CPAKIRK>() },
         };
 
         bool any_comp_prop_kw = false;
@@ -1090,7 +1169,8 @@ CompositionalConfig::CompositionalConfig(const Deck& deck, const Runspec& runspe
         this->cpa_props = parseCpa(props_section, *kw, this->comp_names, this->reservoir_props);
     }
     else {
-        for (const std::string name : {"CPACOMP", "CPACROSS", "CPABIC", "CPAION", "CPADIEL"}) {
+        for (const std::string name :
+             {"CPACOMP", "CPACROSS", "CPABIC", "CPAHV", "CPAION", "CPADIEL", "CPAKIRK"}) {
             if (props_section.hasKeyword(name)) {
                 throw OpmInputError {
                     fmt::format("{} needs the CPA keyword", name),
@@ -1195,6 +1275,8 @@ CompositionalConfig CompositionalConfig::serializationTestObject() {
     cpa.ions.push_back({.index = 2, .charge = 1, .diameter = 3.09e-10, .born_radius = 2.395e-10});
     cpa.dielectrics.push_back({.index = 0, .polarizability_volume = 1.4497e-30,
                                .dipole_moment = 6.1876e-30, .g_factor = {3.185, -0.92}});
+    cpa.huron_vidal.push_back({.first = 0, .second = 2, .coefficients = {91.46, 1.2}});
+    cpa.bonded_g_factors.push_back({.index = 0, .neighbours = 4.0, .gamma = 1.1, .theta = 1.65});
     result.cpa_props = cpa;
 
     return result;

@@ -52,73 +52,38 @@ namespace Opm {
  *
  * The bubble-point (dew-point) pressure of a liquid (vapour) with composition
  * \f$z\f$ is the pressure where an infinitesimal vapour (liquid) phase is in
- * equilibrium with it. At fixed temperature and pressure, phase equilibrium
- * requires equal component fugacities:
+ * equilibrium with it. Equilibrium requires equal component fugacities,
  * \f[
  *     x_i\,\phi_i^L(T,p,x) = y_i\,\phi_i^V(T,p,y),
  *     \qquad
  *     K_i = \frac{y_i}{x_i} = \frac{\phi_i^L}{\phi_i^V}.
  * \f]
- * Here \f$x\f$ and \f$y\f$ are liquid and vapour mole fractions and
- * \f$\phi_i^L\f$ and \f$\phi_i^V\f$ are the EOS fugacity coefficients.
- * For a known liquid, \f$x=z\f$ and the unnormalised incipient vapour is
- * \f$Y_i=K_i z_i\f$. For a known vapour, \f$y=z\f$ and the unnormalised
- * incipient liquid is \f$X_i=z_i/K_i\f$. Consequently the saturation equations
- * are
+ * With \f$x=z\f$ at a bubble point and \f$y=z\f$ at a dew point, the incipient
+ * mole fractions \f$K_iz_i\f$ or \f$z_i/K_i\f$ must sum to one:
  * \f[
  *     S_b(p) = \sum_i K_i(p)z_i = 1
- *     \quad\hbox{and}\quad
+ *     \quad\hbox{or}\quad
  *     S_d(p) = \sum_i \frac{z_i}{K_i(p)} = 1.
  * \f]
- * The implementation solves fugacity equality by successive substitution at
- * fixed pressure, with dominant-eigenvalue extrapolation when it contracts
- * slowly. It then solves \f$F(p)=\ln S(p)=0\f$ in \f$\ln p\f$ with fixed-point
- * or secant steps, switching to Illinois regula falsi after bracketing the
- * boundary. Trivial \f$K_i=1\f$ trials restart from the Wilson estimate at the
- * next scan pressure.
  *
- * Fugacity equality and \f$S=1\f$ also admit stationary points inside a
- * two-phase region. Candidate roots are therefore screened by a Michelsen
- * tangent-plane stability trial. With unnormalised trial amounts \f$Y_i\f$,
- * \f$S_Y=\sum_iY_i\f$, and trial composition \f$w_i=Y_i/S_Y\f$, its stationary
- * equations are
- * \f[
- *     Y_i = z_i\frac{\phi_i(T,p,z)}{\phi_i(T,p,w)}.
- * \f]
- * At a stationary point,
- * \f[
- *     \operatorname{TPD}(w)
- *       = \sum_iw_i\ln\!\frac{w_i\phi_i(T,p,w)}{z_i\phi_i(T,p,z)}
- *       = -\ln S_Y.
- * \f]
- * Therefore \f$S_Y>1\f$ proves instability; otherwise this trial does not
- * reject the candidate. The trial solver works in \f$u_i=\ln Y_i\f$ and
- * combines substitution with damped Newton steps near critical conditions.
- * Both boundaries of one envelope satisfy fugacity equality and \f$S=1\f$,
- * so an accepted candidate is also classified by its enrichment along the
- * Wilson volatility direction and must belong to the branch searched.
+ * The search has four parts:
+ * -# solve_() scans one branch in \f$\ln p\f$. At each pressure
+ *    stationaryTrial_() solves fugacity equality for the incipient phase,
+ *    and PressureSearch drives \f$F=\ln S\f$ to zero.
+ * -# isBranchRoot_() rejects the trivial solution \f$K_i=1\f$ and a root on
+ *    the other branch of the same envelope; knownPhaseStability_() rejects a
+ *    root where the known phase is unstable.
+ * -# traceEnvelope_() follows a two-phase interval in \f$\ln p\f$ from one
+ *    certified boundary to the other.
+ * -# dewPoint_() tries the upper (retrograde) dew point first and falls back
+ *    on the lower dew point, the bubble point, and tracing the envelope from
+ *    either.
  *
- * A mixture may have lower and upper dew points at a given temperature.  The
- * upper (retrograde) one is the boundary crossed as pressure declines from
- * the single-phase gas region, so the dew-point search tries it first.
- * If the scan fails, a bubble-point search or continuation from a lower dew
- * point can locate the other boundary of the connected vapour/liquid envelope.
- * Continuation advances in \f$\ln p\f$, carries stationary trial amounts from
- * one pressure to the next, and brackets the sign change of \f$\ln S_Y\f$.
- * A failed scan does not establish that no root exists: near a critical point,
- * the two-phase interval can be narrower than the pressure sampling step.
- * A damped Newton stationary solve completes fixed-pressure substitutions that
- * stall near criticality. During continuation, a failed trial point does not
- * discard an existing bracket: alternate interior points are tried, and a
- * bounded forward search can cross an interval of numerical nonconvergence.
- * If a nontrivial stationary branch terminates at a critical endpoint before
- * producing a negative residual, its last point is subjected to the same EOS,
- * fugacity and stability certification as a sign-bracketed boundary.
- * Branch resolution depends on the precision of \c Scalar. The
- * double-precision validation sweep found no isolated unresolved states. In
- * single precision, the convergence thresholds share the same epsilon floor,
- * and a near-critical dew search can resolve the opposite boundary of the same
- * envelope.
+ * A finite scan can miss a two-phase interval narrower than its step, so a
+ * failed search does not establish that no saturation pressure exists. In
+ * single precision a near-critical dew search can also return the opposite
+ * boundary of the same envelope.
+ *
  * Input compositions must contain finite, non-negative mole fractions with a
  * positive total. They are rescaled to sum to one, so they need not do so on
  * entry.
@@ -230,10 +195,8 @@ private:
 
     enum class Stability { Stable, Unstable, Indeterminate };
 
-    // Keep the established double-precision thresholds while making each
-    // convergence test meaningful at Scalar's precision. Every threshold below
-    // reaches this floor in single precision, so criteria that are orders apart
-    // in double collapse onto one value there and limit float branch resolution.
+    // Floor a tolerance at a hundred machine epsilons so that Scalar can meet
+    // it. In single precision every tolerance below sits at this floor.
     static constexpr Scalar precisionTolerance_(const Scalar minimum)
     {
         return std::max(minimum,
@@ -250,11 +213,9 @@ private:
     // Minimum L1 distance used to distinguish the incipient composition from
     // the feed; distinct EOS roots provide an independent check.
     static constexpr Scalar distinctCompositionDistance_ = 1.0e-3;
-    // Maximum |K_i - 1| for a trivial trial. This is looser than
-    // nonlinearTolerance_ so triviality can be detected before convergence.
+    // Maximum |ln K_i| of a trivial trial.
     static constexpr Scalar trivialKDistance_ = 1.0e-5;
-    // Number of substitution iterations between acceleration attempts. A sweep
-    // resolved the most bubble and dew states with intervals from three to five.
+    // Substitution passes between acceleration attempts.
     static constexpr int accelerationInterval_ = 4;
     // Substitution passes of an incipient-phase or stability trial before
     // Newton steps finish it.
@@ -266,11 +227,9 @@ private:
     // relatively rather than by a fixed absolute amount.
     static constexpr Scalar jacobianStep_ = 1.0e-5;
 
-    // Rescale a composition to sum to one. The boundary residual is measured
-    // against one, so a composition that sums to 1 + d cannot meet that test
-    // once |d| exceeds the tolerance. Callers assemble z in floating point,
-    // from a flash or from a restart file's single-precision mole fractions,
-    // so it need not sum exactly.
+    // Rescale a composition to sum to one. The boundary test compares S with
+    // one, which a composition summing to 1 + d cannot meet once |d| exceeds
+    // the tolerance.
     static CompVec normalized_(const CompVec& z)
     {
         const Scalar sum = std::accumulate(z.begin(), z.end(), Scalar{0});
@@ -372,21 +331,12 @@ private:
             && std::min(vmL, vmV) > 2.0 * CubicEOS<Scalar, FluidSystem>::minMolarVolume;
     }
 
-    /*!
-     * \brief Decide whether the cubic equation of state has two distinct
-     *        physical roots at one composition.
-     *
-     * Pure fluids and azeotropes have equal phase compositions at saturation,
-     * so distinct liquid and vapour roots are their only nontriviality
-     * certificate. Both roots are taken at the same composition: comparing
-     * the roots at the known and incipient compositions instead lets a small
-     * composition difference pass as a second root at float precision.
-     *
-     * \param[in] fs Fluid state supplying the temperature, pressure and EOS region.
-     * \param[in] composition Composition at which both roots are evaluated.
-     * \return whether both roots are physical and their molar volumes differ
-     *         by more than \c rootVolumeTolerance_.
-     */
+    // Whether the EOS has two physical roots at one composition, with molar
+    // volumes more than rootVolumeTolerance_ apart relative to the larger.
+    // At a pure-fluid or azeotropic boundary the phase compositions are
+    // equal, and distinct roots are the only sign of a nontrivial solution.
+    // Both roots are taken at the same composition so that a small
+    // composition difference cannot pass for a second root.
     static bool rootsDistinctAtComposition_(
         const FluidState& fs,
         const CompVec& composition)
@@ -623,7 +573,6 @@ private:
 
             Matrix jac(0.0);
             bool jacobianFinite = true;
-            // A fixed step in ln Y gives a relative perturbation of Y.
             constexpr Scalar h = jacobianStep_;
             for (int c = 0; c < numComponents && jacobianFinite; ++c) {
                 Vector v = u;
@@ -677,11 +626,16 @@ private:
      * A Wilson-initialised trial on the same EOS root as the known phase
      * covers the direction the saturation iteration leaves out: a liquid is
      * tested against a heavier liquid, a vapour against a lighter vapour. At
-     * a converged stationary point, \f$\sum_iY_i>1\f$ is equivalent to a
-     * negative tangent-plane distance and therefore proves that \f$z\f$ is
-     * unstable. A sum at or below one passes this trial within tolerance. A
-     * trial that does not converge gives Stability::Indeterminate rather
-     * than a stability claim.
+     * a stationary point with \f$w_i=Y_i/\sum_jY_j\f$, the tangent-plane
+     * distance is
+     * \f[
+     *     \operatorname{TPD}(w)
+     *       = \sum_iw_i\ln\!\frac{w_i\phi_i(T,p,w)}{z_i\phi_i(T,p,z)}
+     *       = -\ln\sum_iY_i,
+     * \f]
+     * so \f$\sum_iY_i>1\f$ proves that \f$z\f$ is unstable. A sum at or below
+     * one passes this trial within tolerance. A trial that does not converge
+     * gives Stability::Indeterminate rather than a stability claim.
      *
      * \param[in] fs Fluid state containing \f$T\f$, \f$p\f$, \f$z\f$, and the EOS region.
      * \param[in] z Composition of the phase being tested.
@@ -816,18 +770,12 @@ private:
     /*!
      * \brief Certify the end of an envelope trace as a boundary of z.
      *
-     * The trial is classified from its enrichment relative to Wilson
-     * volatility,
-     * \f[
-     *     D=\sum_i(w_i-z_i)\ln K_i^W.
-     * \f]
-     * \f$D>0\f$ denotes a vapour-like incipient phase (bubble point), while
-     * \f$D<0\f$ denotes a liquid-like incipient phase (dew point). Fugacity
-     * equality on the liquid and vapour roots this implies, physical EOS
-     * roots, and known-phase stability are checked before returning the
-     * boundary. The roots are not required to be distinct: they coincide at
-     * a critical endpoint, which is one of the boundaries the trace exists to
-     * reach.
+     * A vapour-like incipient phase (isVapourLike_()) makes the end a bubble
+     * point, a liquid-like one a dew point. Fugacity equality on the liquid
+     * and vapour roots this implies, physical EOS roots, and known-phase
+     * stability are checked before returning the boundary. The roots are not
+     * required to be distinct: they coincide at a critical endpoint, which is
+     * one of the boundaries the trace exists to reach.
      */
     static std::optional<EnvelopeBoundary> certifyEnvelopeBoundary_(const EnvelopeTrace& trace,
                                                                     const TracePoint& end)
@@ -875,10 +823,8 @@ private:
     }
 
     // A fixed-pressure trial can fail over a finite interval even though the
-    // stationary branch converges on both sides. Probe past it from the last
-    // inside point and return the first converged residual. Twenty probes
-    // 0.1 apart bound the skipped interval to two units in ln(p), a pressure
-    // ratio of exp(2).
+    // stationary branch converges on both sides. Probe up to 2 in ln(p) past
+    // the last inside point and return the first converged residual.
     static std::optional<TracePoint> probePastGap_(const EnvelopeTrace& trace,
                                                    const TracePoint& inside,
                                                    const Scalar dir)
@@ -915,12 +861,9 @@ private:
      * \brief Contract a bracket of the trace residual onto \f$F=0\f$.
      *
      * A safeguarded secant step keeps every trial between 10 and 90 % of the
-     * bracket, so even a flat residual contracts it. One failed fixed-pressure
-     * solve does not invalidate the two converged ends: progressively finer
-     * dyadic points are tried instead, 15 in all, down to 1/16 of the
-     * bracket. A gap-recovered bracket can span pressures where no
-     * continuation composition was found, so interpolated amounts are only a
-     * starting guess for each trial.
+     * bracket, so even a flat residual contracts it. If the trial there
+     * fails, dyadic points down to 1/16 of the bracket are tried before
+     * giving up.
      *
      * \return the first point within the pressure and residual tolerances.
      */
@@ -1195,8 +1138,6 @@ private:
 
         // Limit the step from lnp to a factor of two, then move a proposal
         // outside the bracket back inside it without changing either end.
-        // The limit alone cannot prevent skipping an unbracketed narrow
-        // envelope.
         Scalar limited_(const Scalar p, const Scalar lnp, const Scalar lnpNext) const
         {
             Scalar pNext = std::exp(lnp + limitLogStep_(lnpNext - lnp));
@@ -1274,24 +1215,12 @@ private:
      * Bubble and upper-dew searches move down from the high-pressure estimate;
      * the lower-dew search moves upward from \f$p_0^d\f$.
      *
-     * At each pressure an incipient-phase stationaryTrial_() solves fugacity
-     * equality,
-     * \f[
-     *     K_i=\frac{\phi_i^L(z)}{\phi_i^V(y)}
-     *         \quad\hbox{(bubble)},
-     *     \qquad
-     *     K_i=\frac{\phi_i^L(x)}{\phi_i^V(z)}
-     *         \quad\hbox{(dew)},
-     * \f]
-     * with incipient amounts \f$Y_i=K_iz_i\f$ or \f$Y_i=z_i/K_i\f$ and
-     * \f$S=\sum_iY_i\f$. Once it converges, \f$F=\ln S\f$ classifies the
-     * pressure and drives the
-     * PressureSearch: \f$F>0\f$ is inside the two-phase region and \f$F<0\f$
-     * is outside. A converged \f$S=1\f$ state is returned only after rejecting
-     * the trivial \f$K=1\f$ solution, confirming from
-     * \f$D=\sum_i(w_i-z_i)\ln K_i^W\f$ that the incipient phase belongs to
-     * the branch being searched rather than to the opposite boundary of the
-     * same envelope, and certifying known-phase stability.
+     * At each pressure stationaryTrial_() solves fugacity equality for the
+     * incipient amounts \f$Y_i\f$, \f$K_iz_i\f$ or \f$z_i/K_i\f$. Once it
+     * converges, \f$F=\ln\sum_iY_i\f$ classifies the pressure and drives the
+     * PressureSearch: \f$F>0\f$ is inside the two-phase region, \f$F<0\f$ and
+     * a trivial trial outside. A state with \f$F=0\f$ is returned once
+     * isBranchRoot_() and knownPhaseStability_() accept it.
      *
      * A finite scan can miss a narrow phase interval, so exhausting the search
      * returns no point and never claims that the branch has no root.
@@ -1314,13 +1243,8 @@ private:
         }
         const CompVec wilsonKp = wilsonKp_(temp, FluidSystem::eosRegion(eosRegionIdx));
         const bool bubble = (mode == Mode::Bubble);
-        // The bubble point and the retrograde dew point are approached from
-        // the high-pressure side, the lower dew point from the low-pressure side.
         const bool fromAbove = (mode != Mode::DewLower);
 
-        // Wilson K scales as 1/p, so its saturation sum supplies the initial
-        // pressure. The upper dew search starts from the same high estimate as
-        // the bubble search.
         Scalar p = 0.0;
         if (mode == Mode::DewLower) {
             for (int c = 0; c < numComponents; ++c) {
@@ -1355,10 +1279,8 @@ private:
             const bool converged = trial.status == TrialStatus::Converged;
             const bool rootsDistinct = converged && rootsDistinctAtComposition_(fs, z);
 
-            // Only a converged trial may update the scan endpoint.
+            // A converged trivial trial is outside without a residual.
             if (converged && isTrivial_(Y, z) && !rootsDistinct) {
-                // No nontrivial trial was found. Advance the scan endpoint;
-                // collapse onto one root does not establish phase stability.
                 search.markOutside(p);
                 p = search.bisectOrScan(p);
                 Y = trialAmounts_(wilsonK_(wilsonKp, p), z, bubble);
@@ -1369,8 +1291,7 @@ private:
             if (!positiveFinite_(sum)) {
                 return std::nullopt;
             }
-            // The pressure criterion is only meaningful once the trial has
-            // reached fugacity equality.
+            // S = 1 marks a saturation point only at fugacity equality.
             if (converged && std::abs(sum - 1.0) < boundaryResidualTolerance_) {
                 CompVec incipient;
                 for (int c = 0; c < numComponents; ++c) {
@@ -1387,20 +1308,16 @@ private:
                         break;
                     }
                 }
-                // Reject this stationary point and continue searching.
                 search.markOutside(p);
                 p = search.bisectOrScan(p);
                 Y = trialAmounts_(wilsonK_(wilsonKp, p), z, bubble);
                 continue;
             }
 
-            // The incipient amount is the residual of the search: ln(sum) is
-            // positive inside the two-phase region and negative outside it,
-            // and the root is where it vanishes.
             const Scalar f = std::log(sum);
             if (!converged) {
-                // An unconverged trial classifies nothing. Let the carried-over
-                // amounts keep converging within the bracket.
+                // An unconverged trial steers the next pressure but leaves the
+                // bracket alone.
                 p = search.fixedPointStep(p, f);
                 continue;
             }
@@ -1412,9 +1329,6 @@ private:
             }
             p = search.next(p, f);
         }
-
-        // Neither a finite scan nor collapse onto a trivial stationary point
-        // proves that an upper root is absent.
         return std::nullopt;
     }
 };

@@ -1085,6 +1085,296 @@ private:
         return std::nullopt;
     }
 
+    // Whether the fixed-pressure substitution converged, and whether every
+    // K_i of the result lies within trivialKDistance_ of one.
+    struct FixedPressureSolve
+    {
+        bool converged;
+        bool trivial;
+    };
+
+    /*!
+     * \brief Solve fugacity equality at the pressure of a branch search.
+     *
+     * Successive substitution solves
+     * \f[
+     *     K_i^{n+1}=\frac{\phi_i^L(z)}{\phi_i^V(y^n)}
+     *         \quad\hbox{(bubble)},
+     *     \qquad
+     *     K_i^{n+1}=\frac{\phi_i^L(x^n)}{\phi_i^V(z)}
+     *         \quad\hbox{(dew)},
+     * \f]
+     * with \f$y_i^n=K_i^nz_i/S_b\f$ or \f$x_i^n=z_i/(K_i^nS_d)\f$, and
+     * extrapolates every accelerationInterval_ passes. A slowly contracting
+     * substitution is completed by stationaryTrial_() at the same pressure.
+     *
+     * \param[in] feed State at the search pressure with the known phase at \p z.
+     * \param[in] z Composition of the known phase.
+     * \param[in] bubble Whether the known phase is the liquid.
+     * \param[in,out] K Starting ratios in, the last iterate out.
+     * \return the convergence of K, or no value after a non-finite iterate.
+     */
+    static std::optional<FixedPressureSolve> solveAtPressure_(const FluidState& feed,
+                                                              const CompVec& z,
+                                                              const bool bubble,
+                                                              CompVec& K)
+    {
+        constexpr int maxSubstitutionIterations = 500;
+        const auto knownPhaseIdx = bubble ? oilPhaseIdx : gasPhaseIdx;
+        const auto incipientPhaseIdx = bubble ? gasPhaseIdx : oilPhaseIdx;
+
+        auto fs = feed;
+        ParameterCache paramCache(fs.eosRegionIndex());
+        CompVec phiKnown;
+
+        bool trivial = false;
+        bool converged = false;
+        // The previous change of ln K, for the dominant-eigenvalue
+        // extrapolation below.
+        CompVec dPrev{};
+        for (int inner = 0; inner < maxSubstitutionIterations; ++inner) {
+            if (!std::ranges::all_of(K, positiveFinite_)) {
+                return std::nullopt;
+            }
+            const CompVec incipient = trialAmounts_(K, z, bubble);
+            const Scalar sum = std::accumulate(incipient.begin(), incipient.end(), Scalar{0});
+            if (!positiveFinite_(sum)) {
+                return std::nullopt;
+            }
+            for (int c = 0; c < numComponents; ++c) {
+                fs.setMoleFraction(incipientPhaseIdx, c, incipient[c] / sum);
+            }
+
+            // The known phase is fixed throughout the substitution at this pressure.
+            if (inner == 0) {
+                paramCache.updatePhase(fs, knownPhaseIdx);
+                for (int c = 0; c < numComponents; ++c) {
+                    phiKnown[c] = FluidSystem::fugacityCoefficient(
+                        fs, paramCache, knownPhaseIdx, c);
+                }
+            }
+            const int unchanged = inner == 0
+                ? ParameterCache::None : ParameterCache::Temperature | ParameterCache::Pressure;
+            paramCache.updatePhase(fs, incipientPhaseIdx, unchanged);
+
+            Scalar change = 0.0;
+            trivial = true;
+            CompVec d;
+            for (int c = 0; c < numComponents; ++c) {
+                const Scalar phiIncipient = FluidSystem::fugacityCoefficient(
+                    fs, paramCache, incipientPhaseIdx, c);
+                const Scalar newK = bubble ? phiKnown[c] / phiIncipient
+                                          : phiIncipient / phiKnown[c];
+                if (!positiveFinite_(newK)) {
+                    return std::nullopt;
+                }
+                // Relative to the magnitude of K: an absolute measure is
+                // unreachable for the large K of a light component.
+                change = std::max(change, std::abs(newK - K[c]) /
+                                          std::max(Scalar{1}, std::abs(newK)));
+                trivial = trivial && (std::abs(newK - 1.0) < trivialKDistance_);
+                d[c] = std::log(newK) - std::log(K[c]);
+                K[c] = newK;
+            }
+            if (change < nonlinearTolerance_) {
+                converged = true;
+                break;
+            }
+
+            if (inner % accelerationInterval_ == accelerationInterval_ - 1) {
+                accelerate_(K, d, dPrev);
+            }
+            dPrev = d;
+        }
+        if (converged) {
+            return FixedPressureSolve{true, trivial};
+        }
+
+        CompVec candidate = trialAmounts_(K, z, bubble);
+        Scalar candidateSum{};
+        if (!stationaryTrial_(fs, z, knownPhaseIdx, incipientPhaseIdx, candidate, candidateSum)) {
+            return FixedPressureSolve{false, trivial};
+        }
+        for (int c = 0; c < numComponents; ++c) {
+            fs.setMoleFraction(incipientPhaseIdx, c, candidate[c] / candidateSum);
+        }
+        paramCache.updatePhase(fs, incipientPhaseIdx);
+        trivial = true;
+        for (int c = 0; c < numComponents; ++c) {
+            const Scalar phiIncipient = FluidSystem::fugacityCoefficient(
+                fs, paramCache, incipientPhaseIdx, c);
+            const Scalar newK = bubble ? phiKnown[c] / phiIncipient
+                                      : phiIncipient / phiKnown[c];
+            if (!positiveFinite_(newK)) {
+                return std::nullopt;
+            }
+            trivial = trivial && (std::abs(newK - 1.0) < trivialKDistance_);
+            K[c] = newK;
+        }
+        return FixedPressureSolve{true, trivial};
+    }
+
+    /*!
+     * \brief The pressure iteration of a branch search, in \f$q=\ln p\f$.
+     *
+     * It keeps the latest trials on either side of the boundary, where
+     * \f$F=\ln S\f$ is positive inside the two-phase region. A trivial or
+     * rejected trial is outside without a usable \f$F\f$. Within a bracket
+     * whose ends both carry \f$F\f$ the next pressure follows the Illinois
+     * regula-falsi formula
+     * \f[
+     *     q_{n+1}=q_{out}-F_{out}
+     *       \frac{q_{in}-q_{out}}{F_{in}-F_{out}}.
+     * \f]
+     * Before that it uses a secant through the previous trial while the slope
+     * has the sign the branch implies, and otherwise the fixed-point step
+     * \f$q_{n+1}=q_n\mathbin{\pm}F_n\f$. Steps are capped at a factor of two in
+     * pressure and kept inside the bracket.
+     */
+    class PressureSearch
+    {
+    public:
+        explicit PressureSearch(const bool fromAbove)
+            : fromAbove_(fromAbove)
+        {}
+
+        void markInside(const Scalar p, const Scalar f)
+        {
+            // Illinois: replacing the same end twice in a row halves the
+            // value kept at the other end, so regula falsi cannot stall
+            // against it.
+            if (haveIn_ && lastSide_ > 0 && haveFOut_) {
+                fOut_ *= 0.5;
+            }
+            pIn_ = p;
+            fIn_ = f;
+            haveIn_ = true;
+            lastSide_ = 1;
+        }
+
+        void markOutside(const Scalar p, const Scalar f)
+        {
+            if (haveOut_ && haveFOut_ && lastSide_ < 0 && haveIn_) {
+                fIn_ *= 0.5;
+            }
+            pOut_ = p;
+            fOut_ = f;
+            haveOut_ = true;
+            haveFOut_ = true;
+            lastSide_ = -1;
+        }
+
+        // A trivial or rejected trial moves the outside end without a residual.
+        void markOutside(const Scalar p)
+        {
+            pOut_ = p;
+            haveOut_ = true;
+            haveFOut_ = false;
+            lastSide_ = 0;
+        }
+
+        // After a trial that marked p outside without a residual: bisect the
+        // bracket if there is one, otherwise continue the scan.
+        Scalar bisectOrScan(const Scalar p) const
+        {
+            return haveIn_ ? std::sqrt(pOut_ * pIn_)
+                           : p * (fromAbove_ ? scanStep_ : Scalar{1} / scanStep_);
+        }
+
+        // The fixed-point step p S towards the root that K ~ 1/p implies.
+        Scalar fixedPointStep(const Scalar p, const Scalar f) const
+        {
+            const Scalar lnp = std::log(p);
+            return limited_(p, lnp, lnp + (fromAbove_ ? f : -f));
+        }
+
+        // The next pressure after a classified trial (p, f).
+        Scalar next(const Scalar p, const Scalar f)
+        {
+            const Scalar lnp = std::log(p);
+            Scalar lnpNext{};
+            if (!regulaFalsi_(lnpNext) && !secant_(lnp, f, lnpNext)) {
+                lnpNext = lnp + (fromAbove_ ? f : -f);
+            }
+            lnpPrev_ = lnp;
+            fPrev_ = f;
+            havePrev_ = true;
+            return limited_(p, lnp, lnpNext);
+        }
+
+    private:
+        // This scan step can skip a narrow envelope; dewPressure() tries
+        // continuation from another boundary if the scan fails.
+        static constexpr Scalar scanStep_ = 0.9;
+
+        bool regulaFalsi_(Scalar& lnpNext) const
+        {
+            if (!haveIn_ || !haveOut_ || !haveFOut_ || fIn_ == fOut_) {
+                return false;
+            }
+            const Scalar lnpIn = std::log(pIn_);
+            const Scalar lnpOut = std::log(pOut_);
+            lnpNext = lnpOut - fOut_ * (lnpIn - lnpOut) / (fIn_ - fOut_);
+            return true;
+        }
+
+        // S grows towards the root: as pressure falls from above, or rises
+        // from below. Only a slope of that sign gives a secant step.
+        bool secant_(const Scalar lnp, const Scalar f, Scalar& lnpNext) const
+        {
+            if (!havePrev_ || lnp == lnpPrev_) {
+                return false;
+            }
+            const Scalar slope = (f - fPrev_) / (lnp - lnpPrev_);
+            const bool slopeOk = fromAbove_ ? (slope < -nonlinearTolerance_)
+                                            : (slope > nonlinearTolerance_);
+            if (slopeOk) {
+                lnpNext = lnp - f / slope;
+            }
+            return slopeOk;
+        }
+
+        // Limit the step from lnp to a factor of two, then move a proposal
+        // outside the bracket back inside it without changing either end.
+        // The limit alone cannot prevent skipping an unbracketed narrow
+        // envelope.
+        Scalar limited_(const Scalar p, const Scalar lnp, const Scalar lnpNext) const
+        {
+            Scalar pNext = std::exp(lnp + limitLogStep_(lnpNext - lnp));
+            if (haveIn_ && haveOut_) {
+                const Scalar lo = std::min(pIn_, pOut_);
+                const Scalar hi = std::max(pIn_, pOut_);
+                if (!(pNext > lo && pNext < hi)) {
+                    pNext = std::sqrt(lo * hi);
+                }
+            }
+            else if (haveOut_ && ((fromAbove_ && pNext >= pOut_) ||
+                                  (!fromAbove_ && pNext <= pOut_)))
+            {
+                pNext = std::sqrt(p * pOut_);
+            }
+            return pNext;
+        }
+
+        bool fromAbove_;
+        // The latest inside trial, where F > 0.
+        bool haveIn_ = false;
+        Scalar pIn_{};
+        Scalar fIn_{};
+        // The latest outside trial. It carries F only after a nontrivial
+        // converged trial.
+        bool haveOut_ = false;
+        bool haveFOut_ = false;
+        Scalar pOut_{};
+        Scalar fOut_{};
+        // The end the latest valued trial replaced: 1 inside, -1 outside.
+        int lastSide_ = 0;
+        // The previous classified trial, for the secant step.
+        bool havePrev_ = false;
+        Scalar lnpPrev_{};
+        Scalar fPrev_{};
+    };
+
     /*!
      * \brief Search one bubble- or dew-pressure branch.
      *
@@ -1098,31 +1388,11 @@ private:
      * Bubble and upper-dew searches move down from the high-pressure estimate;
      * the lower-dew search moves upward from \f$p_0^d\f$.
      *
-     * At each pressure, successive substitution solves
-     * \f[
-     *     K_i^{n+1}=\frac{\phi_i^L(z)}{\phi_i^V(y^n)}
-     *         \quad\hbox{(bubble)},
-     *     \qquad
-     *     K_i^{n+1}=\frac{\phi_i^L(x^n)}{\phi_i^V(z)}
-     *         \quad\hbox{(dew)},
-     * \f]
-     * with \f$y_i^n=K_i^nz_i/S_b\f$ or
-     * \f$x_i^n=z_i/(K_i^nS_d)\f$. A slowly contracting substitution is
-     * completed by the damped Newton stationary solver at the same pressure.
-     * Once the fixed-pressure iteration converges,
-     * \f$F=\ln S\f$ classifies and drives the pressure search: \f$F>0\f$ is
-     * inside the two-phase region and \f$F<0\f$ is outside. Before bracketing,
-     * the method uses a direction-checked secant step or the fixed-point step
-     * \f$\ln p_{n+1}=\ln p_n\mathbin{\pm}F_n\f$. Within a bracket it uses the
-     * Illinois regula-falsi formula
-     * \f[
-     *     q_{n+1}=q_{out}-F_{out}
-     *       \frac{q_{in}-q_{out}}{F_{in}-F_{out}},
-     *     \qquad q=\ln p,
-     * \f]
-     * with bisection safeguards. Pressure changes are capped at a factor of
-     * two. A converged \f$S=1\f$ state is returned only after rejecting the
-     * trivial \f$K=1\f$ solution, confirming from
+     * At each pressure solveAtPressure_() solves fugacity equality. Once it
+     * converges, \f$F=\ln S\f$ classifies the pressure and drives the
+     * PressureSearch: \f$F>0\f$ is inside the two-phase region and \f$F<0\f$
+     * is outside. A converged \f$S=1\f$ state is returned only after rejecting
+     * the trivial \f$K=1\f$ solution, confirming from
      * \f$D=\sum_i(w_i-z_i)\ln K_i^W\f$ that the incipient phase belongs to
      * the branch being searched rather than to the opposite boundary of the
      * same envelope, and certifying known-phase stability.
@@ -1169,186 +1439,29 @@ private:
         }
 
         CompVec K = wilsonK_(wilsonKp, p);
-
-        // The known phase holds z; the incipient phase composition is derived from K.
-        CompVec incipient{};
         const auto knownPhaseIdx = bubble ? oilPhaseIdx : gasPhaseIdx;
-        const auto incipientPhaseIdx = bubble ? gasPhaseIdx : oilPhaseIdx;
-
         auto fs = feedState_(z, temp, eosRegionIdx);
-
-        // pOut is a tentative endpoint from a trivial trial or a converged
-        // incipient amount below one. pIn has a converged amount above one,
-        // establishing instability. Distinct EOS roots alone do not determine
-        // which side of the boundary a trial occupies.
-        Scalar pOut{}, pIn{};
-        bool haveOut = false;
-        bool haveIn = false;
-        // ln(sum) at the bracket ends. A trivial trial supplies no residual,
-        // so fOut is only known after a nontrivial converged one.
-        Scalar fOut{}, fIn{};
-        bool haveFOut = false;
-        // The previous converged non-trivial trial, for the secant step, and
-        // which bracket end the previous step replaced (Illinois damping).
-        Scalar lnpPrev{}, fPrev{};
-        bool havePrev = false;
-        int lastSide = 0;
-        // This scan step can skip a narrow envelope; dewPressure() tries
-        // continuation from another boundary if the scan fails.
-        constexpr Scalar scanStep = 0.9;
+        PressureSearch search(fromAbove);
         constexpr int maxPressureIterations = 200;
-        constexpr int maxSubstitutionIterations = 500;
-
-        // Move an unsafe pressure proposal inside the current bracket without
-        // changing either endpoint.
-        const auto safeguardPressure = [fromAbove, &haveIn = std::as_const(haveIn),
-                                        &haveOut = std::as_const(haveOut),
-                                        &pIn = std::as_const(pIn), &pOut = std::as_const(pOut),
-                                        &p = std::as_const(p)](Scalar pNext) {
-            if (haveIn && haveOut) {
-                const Scalar lo = std::min(pIn, pOut);
-                const Scalar hi = std::max(pIn, pOut);
-                if (!(pNext > lo && pNext < hi)) {
-                    pNext = std::sqrt(lo * hi);
-                }
-            }
-            else if (haveOut && ((fromAbove && pNext >= pOut) ||
-                                 (!fromAbove && pNext <= pOut)))
-            {
-                pNext = std::sqrt(p * pOut);
-            }
-            return pNext;
-        };
-
         for (int outer = 0; outer < maxPressureIterations; ++outer) {
             if (!positiveFinite_(p)) {
                 return std::nullopt;
             }
             setPressure_(fs, p);
-
-            ParameterCache paramCache(fs.eosRegionIndex());
-            CompVec phiKnown;
-
-            // Fugacity equality at fixed pressure: K_c = phi_liquid / phi_vapour.
-            bool trivial = false;
-            bool substitutionConverged = false;
-            // The previous change of ln K, for the dominant-eigenvalue
-            // extrapolation below.
-            CompVec dPrev{};
-            for (int inner = 0; inner < maxSubstitutionIterations; ++inner) {
-                if (!std::ranges::all_of(K, positiveFinite_)) {
-                    return std::nullopt;
-                }
-                incipient = trialAmounts_(K, z, bubble);
-                const Scalar sum = std::accumulate(incipient.begin(), incipient.end(), Scalar{0});
-                if (!positiveFinite_(sum)) {
-                    return std::nullopt;
-                }
-                for (int c = 0; c < numComponents; ++c) {
-                    fs.setMoleFraction(incipientPhaseIdx, c, incipient[c] / sum);
-                }
-
-                // The known phase is fixed throughout the substitution at this pressure.
-                if (inner == 0) {
-                    paramCache.updatePhase(fs, knownPhaseIdx);
-                    for (int c = 0; c < numComponents; ++c) {
-                        phiKnown[c] = FluidSystem::fugacityCoefficient(
-                            fs, paramCache, knownPhaseIdx, c);
-                    }
-                }
-                const int unchanged = inner == 0
-                    ? ParameterCache::None : ParameterCache::Temperature | ParameterCache::Pressure;
-                paramCache.updatePhase(fs, incipientPhaseIdx, unchanged);
-
-                Scalar change = 0.0;
-                trivial = true;
-                CompVec d;
-                for (int c = 0; c < numComponents; ++c) {
-                    const Scalar phiIncipient = FluidSystem::fugacityCoefficient(
-                        fs, paramCache, incipientPhaseIdx, c);
-                    const Scalar newK = bubble ? phiKnown[c] / phiIncipient
-                                              : phiIncipient / phiKnown[c];
-                    if (!positiveFinite_(newK)) {
-                        return std::nullopt;
-                    }
-                    // Relative to the magnitude of K: an absolute measure is
-                    // unreachable for the large K of a light component.
-                    change = std::max(change, std::abs(newK - K[c]) /
-                                              std::max(Scalar{1}, std::abs(newK)));
-                    trivial = trivial && (std::abs(newK - 1.0) < trivialKDistance_);
-                    d[c] = std::log(newK) - std::log(K[c]);
-                    K[c] = newK;
-                }
-                if (change < nonlinearTolerance_) {
-                    substitutionConverged = true;
-                    break;
-                }
-
-                // Every fourth pass, extrapolate the remaining geometric
-                // series in ln K using the last two substitution changes.
-                if (inner % accelerationInterval_ == accelerationInterval_ - 1) {
-                    accelerate_(K, d, dPrev);
-                }
-                dPrev = d;
+            const auto solved = solveAtPressure_(fs, z, bubble, K);
+            if (!solved) {
+                return std::nullopt;
             }
-
-            // Finish slowly contracting near-critical substitutions with the
-            // damped Newton stationary solver used by envelope continuation.
-            if (!substitutionConverged) {
-                CompVec candidate = trialAmounts_(K, z, bubble);
-                Scalar candidateSum{};
-                if (stationaryTrial_(fs, z, knownPhaseIdx, incipientPhaseIdx,
-                                     candidate, candidateSum)) {
-                    for (int c = 0; c < numComponents; ++c) {
-                        fs.setMoleFraction(incipientPhaseIdx, c,
-                                           candidate[c] / candidateSum);
-                    }
-                    paramCache.updatePhase(fs, incipientPhaseIdx);
-                    trivial = true;
-                    for (int c = 0; c < numComponents; ++c) {
-                        const Scalar phiIncipient = FluidSystem::fugacityCoefficient(
-                            fs, paramCache, incipientPhaseIdx, c);
-                        const Scalar newK = bubble ? phiKnown[c] / phiIncipient
-                                                  : phiIncipient / phiKnown[c];
-                        if (!positiveFinite_(newK)) {
-                            return std::nullopt;
-                        }
-                        trivial = trivial && (std::abs(newK - 1.0) < trivialKDistance_);
-                        K[c] = newK;
-                    }
-                    substitutionConverged = true;
-                }
-            }
-
-            const bool rootsDistinct = substitutionConverged
-                && rootsDistinctAtComposition_(fs, z);
-
-            const auto markOutside = [&pOut, &haveOut, &haveFOut, &fOut, &p = std::as_const(p)](
-                                         const bool withValue, const Scalar value) {
-                pOut = p;
-                haveOut = true;
-                haveFOut = withValue;
-                fOut = value;
-            };
-            // Step from a trial the substitution could not classify: bisect
-            // the bracket if there is one, otherwise continue the scan.
-            const auto stepUnclassified = [&p, &K, fromAbove, &wilsonKp,
-                                           &haveIn = std::as_const(haveIn),
-                                           &pOut = std::as_const(pOut),
-                                           &pIn = std::as_const(pIn)]() {
-                p = haveIn ? std::sqrt(pOut * pIn)
-                           : p * (fromAbove ? scanStep : Scalar{1} / scanStep);
-                K = wilsonK_(wilsonKp, p);
-            };
+            const bool rootsDistinct = solved->converged && rootsDistinctAtComposition_(fs, z);
 
             // The looser triviality tolerance can be met before K converges.
             // Only a converged trial may update the scan endpoint.
-            if (substitutionConverged && trivial && !rootsDistinct) {
+            if (solved->converged && solved->trivial && !rootsDistinct) {
                 // No nontrivial trial was found. Advance the scan endpoint;
                 // collapse onto one root does not establish phase stability.
-                markOutside(false, Scalar{0});
-                lastSide = 0;
-                stepUnclassified();
+                search.markOutside(p);
+                p = search.bisectOrScan(p);
+                K = wilsonK_(wilsonKp, p);
                 continue;
             }
 
@@ -1360,9 +1473,9 @@ private:
             // The pressure criterion is only meaningful once the fixed-pressure
             // substitution has actually reached fugacity equality; exhausting
             // the inner loop is a failure, not a solution.
-            if (substitutionConverged
-                && std::abs(sum - 1.0) < boundaryResidualTolerance_) {
+            if (solved->converged && std::abs(sum - 1.0) < boundaryResidualTolerance_) {
                 const CompVec candidateWilsonK = wilsonK_(wilsonKp, p);
+                CompVec incipient;
                 for (int c = 0; c < numComponents; ++c) {
                     incipient[c] = amounts[c] / sum;
                 }
@@ -1393,9 +1506,9 @@ private:
                     }
                 }
                 // Reject this stationary point and continue searching.
-                markOutside(false, Scalar{0});
-                lastSide = 0;
-                stepUnclassified();
+                search.markOutside(p);
+                p = search.bisectOrScan(p);
+                K = wilsonK_(wilsonKp, p);
                 continue;
             }
 
@@ -1403,74 +1516,19 @@ private:
             // positive inside the two-phase region and negative outside it,
             // and the root is where it vanishes.
             const Scalar f = std::log(sum);
-            const Scalar lnp = std::log(p);
-
-            if (!substitutionConverged) {
-                // An exhausted substitution classifies nothing.  Take the
-                // fixed-point step K ~ 1/p implies, p * sum towards the root,
-                // and let the carried-over K keep converging within the bracket.
-                const Scalar lnpFixed = lnp + (fromAbove ? f : -f);
-                p = safeguardPressure(std::exp(lnp + limitLogStep_(lnpFixed - lnp)));
+            if (!solved->converged) {
+                // An exhausted substitution classifies nothing. Let the
+                // carried-over K keep converging within the bracket.
+                p = search.fixedPointStep(p, f);
                 continue;
             }
-
             if (f > 0) {
-                // Inside the two-phase region.  Illinois: replacing the same
-                // end twice in a row halves the value kept at the other end,
-                // so regula falsi cannot stall against it.
-                if (haveIn && lastSide > 0 && haveFOut) {
-                    fOut *= 0.5;
-                }
-                pIn = p;
-                fIn = f;
-                haveIn = true;
-                lastSide = 1;
+                search.markInside(p, f);
             }
             else {
-                if (haveOut && haveFOut && lastSide < 0 && haveIn) {
-                    fIn *= 0.5;
-                }
-                markOutside(true, f);
-                lastSide = -1;
+                search.markOutside(p, f);
             }
-
-            // Propose the next pressure in ln p.  Regula falsi within a bracket
-            // whose ends both carry a value; a secant through the previous
-            // trial before the bracket closes, provided the slope has the sign
-            // the branch implies (sum grows towards the root: falling pressure
-            // from above, rising pressure from below); and the fixed-point
-            // step otherwise.
-            Scalar lnpNext{};
-            bool proposed = false;
-            if (haveIn && haveOut && haveFOut) {
-                const Scalar lnpIn = std::log(pIn);
-                const Scalar lnpOut = std::log(pOut);
-                if (fIn != fOut) {
-                    lnpNext = lnpOut - fOut * (lnpIn - lnpOut) / (fIn - fOut);
-                    proposed = true;
-                }
-            }
-            if (!proposed && havePrev && lnp != lnpPrev) {
-                const Scalar slope = (f - fPrev) / (lnp - lnpPrev);
-                const bool slopeOk = fromAbove ? (slope < -nonlinearTolerance_)
-                                               : (slope > nonlinearTolerance_);
-                if (slopeOk) {
-                    lnpNext = lnp - f / slope;
-                    proposed = true;
-                }
-            }
-            if (!proposed) {
-                lnpNext = lnp + (fromAbove ? f : -f);
-            }
-            lnpPrev = lnp;
-            fPrev = f;
-            havePrev = true;
-
-            // Limit extrapolation to a factor of two and stay inside a known
-            // bracket. This step limit alone cannot prevent skipping an
-            // unbracketed narrow envelope.
-            lnpNext = lnp + limitLogStep_(lnpNext - lnp);
-            p = safeguardPressure(std::exp(lnpNext));
+            p = search.next(p, f);
         }
 
         // Neither a finite scan nor collapse onto a trivial stationary point

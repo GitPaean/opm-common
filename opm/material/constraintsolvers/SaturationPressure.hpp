@@ -40,6 +40,7 @@
 #include <limits>
 #include <numbers>
 #include <numeric>
+#include <optional>
 #include <utility>
 
 namespace Opm {
@@ -143,18 +144,8 @@ public:
                                              Scalar& press,
                                              CompVec& vapor)
     {
-        // The search uses the incipient composition as scratch, so give it one
-        // of its own and publish only once it has converged.
-        Scalar p{};
-        CompVec incipient{};
-        if (solve_(normalized_(liquid), temp, eosRegionIdx, Mode::Bubble, p, incipient)
-            != Outcome::Converged) {
-            return false;
-        }
-
-        press = p;
-        vapor = incipient;
-        return true;
+        return publish_(solve_(normalized_(liquid), temp, eosRegionIdx, Mode::Bubble),
+                        press, vapor);
     }
 
     /// Computes the dew-point pressure of a vapour with composition \p vapor at
@@ -171,74 +162,62 @@ public:
                                           Scalar& press,
                                           CompVec& liquid)
     {
-        // Every trial below writes through to its output, and a later one may
-        // still fail, so stage both and publish only on success.
-        Scalar p{};
-        CompVec incipient{};
-        if (!dewPressure_(normalized_(vapor), temp, eosRegionIdx, p, incipient)) {
-            return false;
-        }
-
-        press = p;
-        liquid = incipient;
-        return true;
+        return publish_(dewPoint_(normalized_(vapor), temp, eosRegionIdx), press, liquid);
     }
 
 private:
-    /// \copydoc dewPressure
-    /// Takes an already normalised \p z and may write to its outputs on failure.
-    static bool dewPressure_(const CompVec& z,
-                             const Scalar temp,
-                             const unsigned eosRegionIdx,
-                             Scalar& press,
-                             CompVec& liquid)
+    // A saturation pressure and the composition of the incipient phase there.
+    struct SaturationPoint
     {
-        if (solve_(z, temp, eosRegionIdx, Mode::DewUpper, press, liquid)
-            == Outcome::Converged) {
-            return true;
+        Scalar pressure;
+        CompVec incipient;
+    };
+
+    static bool publish_(const std::optional<SaturationPoint>& point,
+                         Scalar& press,
+                         CompVec& incipient)
+    {
+        if (!point) {
+            return false;
+        }
+        press = point->pressure;
+        incipient = point->incipient;
+        return true;
+    }
+
+    /// The dew-point search of dewPressure() for an already normalised \p z.
+    static std::optional<SaturationPoint> dewPoint_(const CompVec& z,
+                                                    const Scalar temp,
+                                                    const unsigned eosRegionIdx)
+    {
+        if (auto upper = solve_(z, temp, eosRegionIdx, Mode::DewUpper)) {
+            return upper;
         }
 
-        Scalar pLower{};
-        CompVec lowerLiquid{};
-        if (solve_(z, temp, eosRegionIdx, Mode::DewLower, pLower, lowerLiquid)
-            != Outcome::Converged) {
-            // Both dew scans can miss a narrow envelope. Try locating its
-            // bubble boundary, then trace down to the dew point.
-            Scalar pBubble{};
-            CompVec bubbleVapor{};
-            if (solve_(z, temp, eosRegionIdx, Mode::Bubble, pBubble, bubbleVapor)
-                != Outcome::Converged) {
-                return false;
-            }
-            return traceEnvelope_(z, temp, eosRegionIdx, pBubble, bubbleVapor,
-                                  /*fromBubble=*/true, press, liquid);
-        }
-
-        if (std::ranges::count_if(z, [](const Scalar zi) { return zi > 0.0; }) == 1) {
-            // A pure fluid has the same bubble and dew pressure.
-            press = pLower;
-            liquid = lowerLiquid;
-            return true;
+        // A pure fluid has the same bubble and dew pressure.
+        const auto lower = solve_(z, temp, eosRegionIdx, Mode::DewLower);
+        if (lower && std::ranges::count_if(z, [](const Scalar zi) { return zi > 0.0; }) == 1) {
+            return lower;
         }
 
         // An independently located bubble boundary identifies an ordinary
         // envelope without needing to trace it from the lower dew point.
-        Scalar pBubble{};
-        CompVec bubbleVapor{};
-        if (solve_(z, temp, eosRegionIdx, Mode::Bubble, pBubble, bubbleVapor)
-                == Outcome::Converged && pBubble >= pLower) {
-            press = pLower;
-            liquid = lowerLiquid;
-            return true;
+        const auto bubble = solve_(z, temp, eosRegionIdx, Mode::Bubble);
+        if (lower && bubble && bubble->pressure >= lower->pressure) {
+            return lower;
         }
-        // A lower root alone is a seed, not a fallback answer. Start just
-        // inside and follow the envelope to its upper dew or bubble boundary.
-        return traceEnvelope_(z, temp, eosRegionIdx, pLower, lowerLiquid,
-                              /*fromBubble=*/false, press, liquid);
-    }
 
-    // A finite scan cannot establish that an unsampled interval has no root.
-    enum class Outcome { Converged, GaveUp };
+        // A lower root alone is a seed, not a fallback answer: follow the
+        // envelope up to its upper dew or bubble boundary. When both dew scans
+        // miss a narrow envelope, trace down from its bubble boundary instead.
+        if (lower) {
+            return traceEnvelope_(z, temp, eosRegionIdx, *lower, /*fromBubble=*/false);
+        }
+        if (bubble) {
+            return traceEnvelope_(z, temp, eosRegionIdx, *bubble, /*fromBubble=*/true);
+        }
+        return std::nullopt;
+    }
 
     // The saturation-pressure branch being searched.  The bubble point and the
     // upper (retrograde) dew point are approached from the high-pressure side,
@@ -756,21 +735,16 @@ private:
      * \param[in] z Composition whose saturation pressure is sought.
      * \param[in] temp Absolute temperature.
      * \param[in] eosRegionIdx Reservoir EOS region of the equation of state.
-     * \param[in] pSeed Pressure of the known boundary.
-     * \param[in] seedTrial Equilibrium composition at the known boundary.
+     * \param[in] seed The known boundary and its equilibrium composition.
      * \param[in] fromBubble Whether the seed is a bubble rather than dew point.
-     * \param[out] press Selected dew-point pressure.
-     * \param[out] liquid Incipient liquid composition at \p press.
-     * \return whether continuation found and certified the requested result.
+     * \return the dew point with its incipient liquid, if continuation found
+     *         and certified one.
      */
-    static bool traceEnvelope_(const CompVec& z,
-                               const Scalar temp,
-                               const unsigned eosRegionIdx,
-                               const Scalar pSeed,
-                               const CompVec& seedTrial,
-                               const bool fromBubble,
-                               Scalar& press,
-                               CompVec& liquid)
+    static std::optional<SaturationPoint> traceEnvelope_(const CompVec& z,
+                                                         const Scalar temp,
+                                                         const unsigned eosRegionIdx,
+                                                         const SaturationPoint& seed,
+                                                         const bool fromBubble)
     {
         const Scalar dir = fromBubble ? Scalar{-1} : Scalar{1};
         CompositionalFluidState<Scalar, FluidSystem> fs;
@@ -808,9 +782,9 @@ private:
             bool complete = true;
             for (const unsigned trialPhase : {oilPhaseIdx, gasPhaseIdx}) {
                 bool converged = false;
-                for (int seed = 0; seed < 2; ++seed) {
+                for (const bool wilsonStart : {false, true}) {
                     CompVec candidate = Y;
-                    if (seed == 1) {
+                    if (wilsonStart) {
                         for (int c = 0; c < numComponents; ++c) {
                             const Scalar k = Kp[c] / p;
                             candidate[c] = trialPhase == oilPhaseIdx ? z[c] / k : z[c] * k;
@@ -842,9 +816,9 @@ private:
             return true;
         };
 
-        const auto certifyBoundary = [&fs = std::as_const(fs), &z, &Kp, fromBubble, pSeed,
-                                      &seedTrial, &press, &liquid](
-                                         const Scalar lnp, CompVec Y, const Scalar f) {
+        const auto certifyBoundary = [&fs = std::as_const(fs), &z, &Kp, fromBubble, &seed](
+                                         const Scalar lnp, CompVec Y, const Scalar f)
+            -> std::optional<SaturationPoint> {
             const Scalar p = std::exp(lnp);
             CompVec K = Kp;
             Scalar direction = 0.0;
@@ -857,7 +831,7 @@ private:
             // Wilson volatility direction, then verify fugacity equality
             // with the corresponding liquid/vapour EOS roots.
             if (std::abs(direction) < directionTolerance_) {
-                return false;
+                return std::nullopt;
             }
             const bool bubble = direction > 0.0;
             const unsigned knownPhase = bubble ? oilPhaseIdx : gasPhaseIdx;
@@ -877,7 +851,7 @@ private:
             const Scalar vmV = cache.molarVolume(gasPhaseIdx);
             if (!positiveFinite_(vmL) || !positiveFinite_(vmV)
                 || std::min(vmL, vmV) <= 2.0 * clampedMolarVolume_) {
-                return false;
+                return std::nullopt;
             }
             for (int c = 0; c < numComponents; ++c) {
                 if (z[c] > 0.0) {
@@ -887,27 +861,23 @@ private:
                         state, cache, trialPhase, c);
                     if (!positiveFinite_(a) || !positiveFinite_(b)
                         || std::abs(std::log(a / b)) > stabilityTolerance_) {
-                        return false;
+                        return std::nullopt;
                     }
                 }
             }
             if (knownPhaseStability_(state, z, knownPhase, K, bubble)
                 != Stability::Stable) {
-                return false;
+                return std::nullopt;
             }
             if (fromBubble) {
                 // Down from a bubble point the envelope can only close
                 // at a dew point; anything else is not this envelope.
                 if (bubble) {
-                    return false;
+                    return std::nullopt;
                 }
-                press = p;
-                liquid = Y;
-                return true;
+                return SaturationPoint{p, Y};
             }
-            press = bubble ? pSeed : p;
-            liquid = bubble ? seedTrial : Y;
-            return true;
+            return bubble ? seed : SaturationPoint{p, Y};
         };
 
         // All pressure steps below are in ln(p).
@@ -924,7 +894,7 @@ private:
         constexpr Scalar minSecantFraction = 0.1;
         constexpr Scalar maxSecantFraction = 0.9;
 
-        const Scalar seed = std::log(pSeed);
+        const Scalar lnpSeed = std::log(seed.pressure);
         Scalar lo{}, fLo{};
         CompVec yLo{};
         Scalar step = initialWalkStep;
@@ -936,8 +906,8 @@ private:
         constexpr int maxWalkSteps = 400;
         constexpr int maxBoundarySteps = 80;
         for (int refine = 0; refine < maxSeedRefinements; ++refine) {
-            lo = seed + dir * step;
-            yLo = seedTrial;
+            lo = lnpSeed + dir * step;
+            yLo = seed.incipient;
             if (evaluate(lo, yLo, fLo) && fLo > boundaryResidualTolerance_) {
                 inside = true;
                 break;
@@ -945,7 +915,7 @@ private:
             step *= 0.5;
         }
         if (!inside) {
-            return false;
+            return std::nullopt;
         }
 
         Scalar hi{}, fHi{};
@@ -957,9 +927,10 @@ private:
             if (!evaluate(hi, yHi, fHi)) {
                 step *= 0.5;
                 if (step < boundaryPressureTolerance_) {
-                    if (std::abs(fLo) < boundaryResidualTolerance_
-                        && certifyBoundary(lo, yLo, fLo)) {
-                        return true;
+                    if (std::abs(fLo) < boundaryResidualTolerance_) {
+                        if (auto point = certifyBoundary(lo, yLo, fLo)) {
+                            return point;
+                        }
                     }
                     bool recovered = false;
                     // A fixed-pressure trial can fail over a finite interval
@@ -992,7 +963,7 @@ private:
                     if (recovered) {
                         continue;
                     }
-                    return false;
+                    return std::nullopt;
                 }
                 continue;
             }
@@ -1006,7 +977,7 @@ private:
             step = std::min(maxWalkStride, Scalar{2} * step);
         }
         if (!bracketed) {
-            return false;
+            return std::nullopt;
         }
 
         // A gap-recovered bracket can span pressures where no continuation
@@ -1050,7 +1021,7 @@ private:
                 }
             }
             if (!evaluated) {
-                return false;
+                return std::nullopt;
             }
             if (std::abs(hi - lo) < boundaryPressureTolerance_
                 && std::abs(f) < boundaryResidualTolerance_) {
@@ -1067,7 +1038,7 @@ private:
                 yHi = Y;
             }
         }
-        return false;
+        return std::nullopt;
     }
 
     /*!
@@ -1113,27 +1084,23 @@ private:
      * same envelope, and certifying known-phase stability.
      *
      * A finite scan can miss a narrow phase interval, so exhausting the search
-     * returns Outcome::GaveUp and never claims that the branch has no root.
+     * returns no point and never claims that the branch has no root.
      *
      * \param[in] z Known liquid composition for bubble mode, or known vapour
      *              composition for either dew mode.
      * \param[in] temp Absolute temperature.
      * \param[in] eosRegionIdx Reservoir EOS region of the equation of state.
      * \param[in] mode Branch and scan direction.
-     * \param[out] press Saturation pressure; unchanged unless converged.
-     * \param[out] incipient Equilibrium composition of the incipient phase.
-     * \return Outcome::Converged for a certified boundary, otherwise
-     *         Outcome::GaveUp.
+     * \return the certified boundary with the equilibrium composition of its
+     *         incipient phase, if the search found one.
      */
-    static Outcome solve_(const CompVec& z,
-                          const Scalar temp,
-                          const unsigned eosRegionIdx,
-                          const Mode mode,
-                          Scalar& press,
-                          CompVec& incipient)
+    static std::optional<SaturationPoint> solve_(const CompVec& z,
+                                                 const Scalar temp,
+                                                 const unsigned eosRegionIdx,
+                                                 const Mode mode)
     {
         if (!positiveFinite_(temp)) {
-            return Outcome::GaveUp;
+            return std::nullopt;
         }
         const CompVec wilsonKp = wilsonKp_(temp, FluidSystem::eosRegion(eosRegionIdx));
         const bool bubble = (mode == Mode::Bubble);
@@ -1166,6 +1133,7 @@ private:
         CompVec K = wilsonK(p);
 
         // The known phase holds z; the incipient phase composition is derived from K.
+        CompVec incipient{};
         const auto knownPhaseIdx = bubble ? oilPhaseIdx : gasPhaseIdx;
         const auto incipientPhaseIdx = bubble ? gasPhaseIdx : oilPhaseIdx;
 
@@ -1221,7 +1189,7 @@ private:
 
         for (int outer = 0; outer < maxPressureIterations; ++outer) {
             if (!positiveFinite_(p)) {
-                return Outcome::GaveUp;
+                return std::nullopt;
             }
             fs.setPressure(oilPhaseIdx, p);
             fs.setPressure(gasPhaseIdx, p);
@@ -1239,13 +1207,13 @@ private:
                 Scalar sum = 0.0;
                 for (int c = 0; c < numComponents; ++c) {
                     if (!positiveFinite_(K[c])) {
-                        return Outcome::GaveUp;
+                        return std::nullopt;
                     }
                     incipient[c] = bubble ? K[c] * z[c] : z[c] / K[c];
                     sum += incipient[c];
                 }
                 if (!positiveFinite_(sum)) {
-                    return Outcome::GaveUp;
+                    return std::nullopt;
                 }
                 for (int c = 0; c < numComponents; ++c) {
                     fs.setMoleFraction(incipientPhaseIdx, c, incipient[c] / sum);
@@ -1272,7 +1240,7 @@ private:
                     const Scalar newK = bubble ? phiKnown[c] / phiIncipient
                                               : phiIncipient / phiKnown[c];
                     if (!positiveFinite_(newK)) {
-                        return Outcome::GaveUp;
+                        return std::nullopt;
                     }
                     // Relative to the magnitude of K: an absolute measure is
                     // unreachable for the large K of a light component.
@@ -1319,7 +1287,7 @@ private:
                         const Scalar newK = bubble ? phiKnown[c] / phiIncipient
                                                   : phiIncipient / phiKnown[c];
                         if (!positiveFinite_(newK)) {
-                            return Outcome::GaveUp;
+                            return std::nullopt;
                         }
                         trivial = trivial && (std::abs(newK - 1.0) < trivialKDistance_);
                         K[c] = newK;
@@ -1365,7 +1333,7 @@ private:
                 sum += bubble ? K[c] * z[c] : z[c] / K[c];
             }
             if (!positiveFinite_(sum)) {
-                return Outcome::GaveUp;
+                return std::nullopt;
             }
             // The pressure criterion is only meaningful once the fixed-pressure
             // substitution has actually reached fugacity equality; exhausting
@@ -1398,11 +1366,10 @@ private:
                         knownPhaseStability_(fs, z, knownPhaseIdx,
                                              candidateWilsonK, bubble);
                     if (stability == Stability::Indeterminate) {
-                        return Outcome::GaveUp;
+                        return std::nullopt;
                     }
                     if (stability == Stability::Stable) {
-                        press = p;
-                        return Outcome::Converged;
+                        return SaturationPoint{p, incipient};
                     }
                 }
                 // Reject this stationary point and continue searching.
@@ -1488,7 +1455,7 @@ private:
 
         // Neither a finite scan nor collapse onto a trivial stationary point
         // proves that an upper root is absent.
-        return Outcome::GaveUp;
+        return std::nullopt;
     }
 };
 

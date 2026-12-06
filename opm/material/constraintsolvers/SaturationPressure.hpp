@@ -29,6 +29,7 @@
 #ifndef OPM_SATURATION_PRESSURE_HPP
 #define OPM_SATURATION_PRESSURE_HPP
 
+#include <opm/material/eos/CubicEOS.hpp>
 #include <opm/material/fluidstates/CompositionalFluidState.hpp>
 
 #include <dune/common/fmatrix.hh>
@@ -129,6 +130,7 @@ class SaturationPressure
     static constexpr int oilPhaseIdx = FluidSystem::oilPhaseIdx;
     static constexpr int gasPhaseIdx = FluidSystem::gasPhaseIdx;
 
+    using FluidState = CompositionalFluidState<Scalar, FluidSystem>;
     using ParameterCache = typename FluidSystem::template ParameterCache<Scalar>;
 
 public:
@@ -249,9 +251,6 @@ private:
     // Maximum |K_i - 1| for a trivial trial. This is looser than
     // nonlinearTolerance_ so triviality can be detected before convergence.
     static constexpr Scalar trivialKDistance_ = 1.0e-5;
-    // Molar-volume floor used by the cubic EOS. Candidate roots must exceed
-    // twice this value to avoid accepting a root pinned to the clamp.
-    static constexpr Scalar clampedMolarVolume_ = 1.0e-7;
     // Number of substitution iterations between acceleration attempts. A sweep
     // resolved the most bubble and dew states with intervals from three to five.
     static constexpr int accelerationInterval_ = 4;
@@ -291,6 +290,65 @@ private:
         return std::clamp(step, -std::numbers::ln2_v<Scalar>, std::numbers::ln2_v<Scalar>);
     }
 
+    // A state at temperature temp with both phases at composition z.
+    static FluidState feedState_(const CompVec& z, const Scalar temp, const unsigned eosRegionIdx)
+    {
+        FluidState fs;
+        fs.setEosRegionIndex(eosRegionIdx);
+        fs.setTemperature(temp);
+        for (int c = 0; c < numComponents; ++c) {
+            fs.setMoleFraction(oilPhaseIdx, c, z[c]);
+            fs.setMoleFraction(gasPhaseIdx, c, z[c]);
+        }
+        return fs;
+    }
+
+    static void setPressure_(FluidState& fs, const Scalar p)
+    {
+        fs.setPressure(oilPhaseIdx, p);
+        fs.setPressure(gasPhaseIdx, p);
+    }
+
+    // Unnormalised trial amounts from equilibrium ratios: K z for a
+    // vapour-like trial and z / K for a liquid-like one.
+    static CompVec trialAmounts_(const CompVec& K, const CompVec& z, const bool vapourLike)
+    {
+        CompVec Y;
+        for (int c = 0; c < numComponents; ++c) {
+            Y[c] = vapourLike ? K[c] * z[c] : z[c] / K[c];
+        }
+        return Y;
+    }
+
+    static Scalar compositionDistance_(const CompVec& w, const CompVec& z)
+    {
+        Scalar distance = 0.0;
+        for (int c = 0; c < numComponents; ++c) {
+            distance += std::abs(w[c] - z[c]);
+        }
+        return distance;
+    }
+
+    // Enrichment of w relative to z along the Wilson volatility direction,
+    // D = sum_i (w_i - z_i) ln K_i: positive when w is vapour-like and
+    // negative when it is liquid-like.
+    static Scalar volatilityDirection_(const CompVec& w, const CompVec& z, const CompVec& wilsonK)
+    {
+        Scalar direction = 0.0;
+        for (int c = 0; c < numComponents; ++c) {
+            direction += (w[c] - z[c]) * std::log(wilsonK[c]);
+        }
+        return direction;
+    }
+
+    // Both molar volumes are finite and clear of the EOS floor, so neither
+    // root is pinned to the clamp.
+    static bool physicalRoots_(const Scalar vmL, const Scalar vmV)
+    {
+        return positiveFinite_(vmL) && positiveFinite_(vmV)
+            && std::min(vmL, vmV) > 2.0 * CubicEOS<Scalar, FluidSystem>::minMolarVolume;
+    }
+
     /*!
      * \brief Decide whether the cubic equation of state has two distinct
      *        physical roots at one composition.
@@ -307,7 +365,7 @@ private:
      *         by more than \c rootVolumeTolerance_.
      */
     static bool rootsDistinctAtComposition_(
-        const CompositionalFluidState<Scalar, FluidSystem>& fs,
+        const FluidState& fs,
         const CompVec& composition)
     {
         auto rootState = fs;
@@ -321,10 +379,8 @@ private:
         rootCache.updatePhase(rootState, gasPhaseIdx);
         const Scalar vmL = rootCache.molarVolume(oilPhaseIdx);
         const Scalar vmV = rootCache.molarVolume(gasPhaseIdx);
-        return positiveFinite_(vmL) && positiveFinite_(vmV)
-            && std::min(vmL, vmV) > 2.0 * clampedMolarVolume_
-            && std::abs(vmL - vmV)
-                > rootVolumeTolerance_ * std::max(vmL, vmV);
+        return physicalRoots_(vmL, vmV)
+            && std::abs(vmL - vmV) > rootVolumeTolerance_ * std::max(vmL, vmV);
     }
 
     /*!
@@ -408,6 +464,14 @@ private:
         return Kp;
     }
 
+    // The Wilson equilibrium ratios K_i^W = Kp_i / p.
+    static CompVec wilsonK_(const CompVec& Kp, const Scalar p)
+    {
+        CompVec K;
+        std::ranges::transform(Kp, K.begin(), [p](const Scalar Kpi) { return Kpi / p; });
+        return K;
+    }
+
     /*!
      * \brief Test a candidate known phase in the omitted tangent-plane trial
      *        direction.
@@ -431,7 +495,7 @@ private:
      * \param[in] wilsonK Wilson equilibrium-ratio estimate at the trial pressure.
      * \param[in] knownIsLiquid Selects the heavy or light Wilson trial direction.
      */
-    static Stability knownPhaseStability_(const CompositionalFluidState<Scalar, FluidSystem>& fs,
+    static Stability knownPhaseStability_(const FluidState& fs,
                                           const CompVec& z,
                                           const unsigned knownPhaseIdx,
                                           const CompVec& wilsonK,
@@ -452,10 +516,7 @@ private:
 
         // A liquid is tested against a heavier liquid, a vapour against a
         // lighter vapour: the direction the incipient-phase search leaves out.
-        CompVec Y;
-        for (int c = 0; c < numComponents; ++c) {
-            Y[c] = knownIsLiquid ? z[c] / wilsonK[c] : z[c] * wilsonK[c];
-        }
+        CompVec Y = trialAmounts_(wilsonK, z, /*vapourLike=*/!knownIsLiquid);
 
         auto trial = fs;
         ParameterCache trialCache(fs.eosRegionIndex());
@@ -561,7 +622,7 @@ private:
      * \param[out] sum Converged value of \f$S_Y=\sum_iY_i\f$.
      * \return true only when the stationary residual converges.
      */
-    static bool stationaryTrial_(const CompositionalFluidState<Scalar, FluidSystem>& fs,
+    static bool stationaryTrial_(const FluidState& fs,
                                  const CompVec& z,
                                  const unsigned knownPhase,
                                  const unsigned trialPhase,
@@ -747,21 +808,14 @@ private:
                                                          const bool fromBubble)
     {
         const Scalar dir = fromBubble ? Scalar{-1} : Scalar{1};
-        CompositionalFluidState<Scalar, FluidSystem> fs;
-        fs.setEosRegionIndex(eosRegionIdx);
-        fs.setTemperature(temp);
-        for (int c = 0; c < numComponents; ++c) {
-            fs.setMoleFraction(gasPhaseIdx, c, z[c]);
-            fs.setMoleFraction(oilPhaseIdx, c, z[c]);
-        }
+        auto fs = feedState_(z, temp, eosRegionIdx);
         const auto Kp = wilsonKp_(temp, FluidSystem::eosRegion(eosRegionIdx));
         const auto evaluate = [&fs, &z, &Kp](const Scalar lnp, CompVec& Y, Scalar& f) {
             const Scalar p = std::exp(lnp);
             if (!positiveFinite_(p)) {
                 return false;
             }
-            fs.setPressure(oilPhaseIdx, p);
-            fs.setPressure(gasPhaseIdx, p);
+            setPressure_(fs, p);
             ParameterCache cache(fs.eosRegionIndex());
             cache.updatePhase(fs, oilPhaseIdx);
             cache.updatePhase(fs, gasPhaseIdx);
@@ -785,10 +839,7 @@ private:
                 for (const bool wilsonStart : {false, true}) {
                     CompVec candidate = Y;
                     if (wilsonStart) {
-                        for (int c = 0; c < numComponents; ++c) {
-                            const Scalar k = Kp[c] / p;
-                            candidate[c] = trialPhase == oilPhaseIdx ? z[c] / k : z[c] * k;
-                        }
+                        candidate = trialAmounts_(wilsonK_(Kp, p), z, trialPhase == gasPhaseIdx);
                     }
                     Scalar sum{};
                     if (!stationaryTrial_(fs, z, knownPhase, trialPhase,
@@ -796,12 +847,9 @@ private:
                         continue;
                     }
                     converged = true;
-                    Scalar distance = 0.0;
-                    for (int c = 0; c < numComponents; ++c) {
-                        distance += std::abs(candidate[c] / sum - z[c]);
-                    }
                     // The trivial zero is not a sign for root bracketing.
-                    if (distance > distinctCompositionDistance_ && std::log(sum) > best) {
+                    if (compositionDistance_(normalized_(candidate), z) > distinctCompositionDistance_
+                        && std::log(sum) > best) {
                         best = std::log(sum);
                         bestY = candidate;
                     }
@@ -820,13 +868,11 @@ private:
                                          const Scalar lnp, CompVec Y, const Scalar f)
             -> std::optional<SaturationPoint> {
             const Scalar p = std::exp(lnp);
-            CompVec K = Kp;
-            Scalar direction = 0.0;
+            const CompVec K = wilsonK_(Kp, p);
             for (int c = 0; c < numComponents; ++c) {
-                K[c] /= p;
                 Y[c] /= std::exp(f);
-                direction += (Y[c] - z[c]) * std::log(K[c]);
             }
+            const Scalar direction = volatilityDirection_(Y, z, K);
             // Identify the continued trial by its enrichment in the
             // Wilson volatility direction, then verify fugacity equality
             // with the corresponding liquid/vapour EOS roots.
@@ -838,8 +884,7 @@ private:
             const unsigned trialPhase = bubble ? gasPhaseIdx : oilPhaseIdx;
             // The continuation evaluates its trials against the feed in fs.
             auto state = fs;
-            state.setPressure(oilPhaseIdx, p);
-            state.setPressure(gasPhaseIdx, p);
+            setPressure_(state, p);
             for (int c = 0; c < numComponents; ++c) {
                 state.setMoleFraction(knownPhase, c, z[c]);
                 state.setMoleFraction(trialPhase, c, Y[c]);
@@ -849,8 +894,7 @@ private:
             cache.updatePhase(state, gasPhaseIdx);
             const Scalar vmL = cache.molarVolume(oilPhaseIdx);
             const Scalar vmV = cache.molarVolume(gasPhaseIdx);
-            if (!positiveFinite_(vmL) || !positiveFinite_(vmV)
-                || std::min(vmL, vmV) <= 2.0 * clampedMolarVolume_) {
+            if (!physicalRoots_(vmL, vmV)) {
                 return std::nullopt;
             }
             for (int c = 0; c < numComponents; ++c) {
@@ -1124,25 +1168,14 @@ private:
             }
         }
 
-        const auto wilsonK = [&wilsonKp](const Scalar pressure) {
-            CompVec K;
-            std::ranges::transform(wilsonKp, K.begin(),
-                                   [pressure](const Scalar Kp) { return Kp / pressure; });
-            return K;
-        };
-        CompVec K = wilsonK(p);
+        CompVec K = wilsonK_(wilsonKp, p);
 
         // The known phase holds z; the incipient phase composition is derived from K.
         CompVec incipient{};
         const auto knownPhaseIdx = bubble ? oilPhaseIdx : gasPhaseIdx;
         const auto incipientPhaseIdx = bubble ? gasPhaseIdx : oilPhaseIdx;
 
-        CompositionalFluidState<Scalar, FluidSystem> fs;
-        fs.setEosRegionIndex(eosRegionIdx);
-        fs.setTemperature(temp);
-        for (int c = 0; c < numComponents; ++c) {
-            fs.setMoleFraction(knownPhaseIdx, c, z[c]);
-        }
+        auto fs = feedState_(z, temp, eosRegionIdx);
 
         // pOut is a tentative endpoint from a trivial trial or a converged
         // incipient amount below one. pIn has a converged amount above one,
@@ -1191,8 +1224,7 @@ private:
             if (!positiveFinite_(p)) {
                 return std::nullopt;
             }
-            fs.setPressure(oilPhaseIdx, p);
-            fs.setPressure(gasPhaseIdx, p);
+            setPressure_(fs, p);
 
             ParameterCache paramCache(fs.eosRegionIndex());
             CompVec phiKnown;
@@ -1204,14 +1236,11 @@ private:
             // extrapolation below.
             CompVec dPrev{};
             for (int inner = 0; inner < maxSubstitutionIterations; ++inner) {
-                Scalar sum = 0.0;
-                for (int c = 0; c < numComponents; ++c) {
-                    if (!positiveFinite_(K[c])) {
-                        return std::nullopt;
-                    }
-                    incipient[c] = bubble ? K[c] * z[c] : z[c] / K[c];
-                    sum += incipient[c];
+                if (!std::ranges::all_of(K, positiveFinite_)) {
+                    return std::nullopt;
                 }
+                incipient = trialAmounts_(K, z, bubble);
+                const Scalar sum = std::accumulate(incipient.begin(), incipient.end(), Scalar{0});
                 if (!positiveFinite_(sum)) {
                     return std::nullopt;
                 }
@@ -1266,12 +1295,7 @@ private:
             // Finish slowly contracting near-critical substitutions with the
             // damped Newton stationary solver used by envelope continuation.
             if (!substitutionConverged) {
-                CompVec candidate{};
-                for (int c = 0; c < numComponents; ++c) {
-                    if (z[c] > 0.0) {
-                        candidate[c] = bubble ? K[c] * z[c] : z[c] / K[c];
-                    }
-                }
+                CompVec candidate = trialAmounts_(K, z, bubble);
                 Scalar candidateSum{};
                 if (stationaryTrial_(fs, z, knownPhaseIdx, incipientPhaseIdx,
                                      candidate, candidateSum)) {
@@ -1308,13 +1332,13 @@ private:
             };
             // Step from a trial the substitution could not classify: bisect
             // the bracket if there is one, otherwise continue the scan.
-            const auto stepUnclassified = [&p, &K, fromAbove, &wilsonK,
+            const auto stepUnclassified = [&p, &K, fromAbove, &wilsonKp,
                                            &haveIn = std::as_const(haveIn),
                                            &pOut = std::as_const(pOut),
                                            &pIn = std::as_const(pIn)]() {
                 p = haveIn ? std::sqrt(pOut * pIn)
                            : p * (fromAbove ? scanStep : Scalar{1} / scanStep);
-                K = wilsonK(p);
+                K = wilsonK_(wilsonKp, p);
             };
 
             // The looser triviality tolerance can be met before K converges.
@@ -1328,10 +1352,8 @@ private:
                 continue;
             }
 
-            Scalar sum = 0.0;
-            for (int c = 0; c < numComponents; ++c) {
-                sum += bubble ? K[c] * z[c] : z[c] / K[c];
-            }
+            const CompVec amounts = trialAmounts_(K, z, bubble);
+            const Scalar sum = std::accumulate(amounts.begin(), amounts.end(), Scalar{0});
             if (!positiveFinite_(sum)) {
                 return std::nullopt;
             }
@@ -1340,14 +1362,12 @@ private:
             // the inner loop is a failure, not a solution.
             if (substitutionConverged
                 && std::abs(sum - 1.0) < boundaryResidualTolerance_) {
-                Scalar distance = 0.0;
-                Scalar direction = 0.0;
-                const CompVec candidateWilsonK = wilsonK(p);
+                const CompVec candidateWilsonK = wilsonK_(wilsonKp, p);
                 for (int c = 0; c < numComponents; ++c) {
-                    incipient[c] = (bubble ? K[c] * z[c] : z[c] / K[c]) / sum;
-                    distance += std::abs(incipient[c] - z[c]);
-                    direction += (incipient[c] - z[c]) * std::log(candidateWilsonK[c]);
+                    incipient[c] = amounts[c] / sum;
                 }
+                const Scalar distance = compositionDistance_(incipient, z);
+                const Scalar direction = volatilityDirection_(incipient, z, candidateWilsonK);
                 // Require a distinct phase, then check known-phase stability:
                 // fugacity equality also admits stationary points inside the
                 // two-phase region, including nearly identical compositions

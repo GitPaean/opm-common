@@ -329,16 +329,22 @@ private:
         return distance;
     }
 
-    // Enrichment of w relative to z along the Wilson volatility direction,
-    // D = sum_i (w_i - z_i) ln K_i: positive when w is vapour-like and
-    // negative when it is liquid-like.
-    static Scalar volatilityDirection_(const CompVec& w, const CompVec& z, const CompVec& wilsonK)
+    // Whether w is vapour-like relative to z, from its enrichment along the
+    // Wilson volatility direction D = sum_i (w_i - z_i) ln K_i: the incipient
+    // phase of a bubble point has D > 0 and that of a dew point D < 0. No
+    // answer when |D| is below directionTolerance_.
+    static std::optional<bool> isVapourLike_(const CompVec& w,
+                                             const CompVec& z,
+                                             const CompVec& wilsonK)
     {
         Scalar direction = 0.0;
         for (int c = 0; c < numComponents; ++c) {
             direction += (w[c] - z[c]) * std::log(wilsonK[c]);
         }
-        return direction;
+        if (std::abs(direction) < directionTolerance_) {
+            return std::nullopt;
+        }
+        return direction > 0.0;
     }
 
     // Both molar volumes are finite and clear of the EOS floor, so neither
@@ -880,11 +886,11 @@ private:
         for (int c = 0; c < numComponents; ++c) {
             w[c] /= std::exp(end.f);
         }
-        const Scalar direction = volatilityDirection_(w, z, K);
-        if (std::abs(direction) < directionTolerance_) {
+        const auto vapourLike = isVapourLike_(w, z, K);
+        if (!vapourLike) {
             return std::nullopt;
         }
-        const bool bubble = direction > 0.0;
+        const bool bubble = *vapourLike;
         const unsigned knownPhase = bubble ? oilPhaseIdx : gasPhaseIdx;
         const unsigned trialPhase = bubble ? gasPhaseIdx : oilPhaseIdx;
         auto fs = trace.feed;
@@ -1405,6 +1411,33 @@ private:
     };
 
     /*!
+     * \brief Whether a converged \f$S=1\f$ state of a branch search is a root
+     *        of the searched branch.
+     *
+     * Fugacity equality also admits stationary points inside the two-phase
+     * region, including nearly identical compositions on different EOS roots,
+     * and a direct dew iteration can converge to the bubble boundary of z
+     * (and vice versa). The incipient composition \p w therefore qualifies
+     * only when it differs from z or the EOS roots are distinct, and when it
+     * lies on the searched branch's side of the Wilson volatility direction.
+     * Without a decisive direction only distinct roots, a pure-fluid or
+     * azeotropic boundary, qualify. The caller still checks that the known
+     * phase is stable.
+     */
+    static bool isBranchRoot_(const CompVec& z,
+                              const CompVec& w,
+                              const CompVec& wilsonK,
+                              const bool bubble,
+                              const bool rootsDistinct)
+    {
+        const auto vapourLike = isVapourLike_(w, z, wilsonK);
+        const bool branchMatches = vapourLike ? *vapourLike == bubble : rootsDistinct;
+        const bool distinct = compositionDistance_(w, z) > distinctCompositionDistance_
+            || rootsDistinct;
+        return distinct && branchMatches;
+    }
+
+    /*!
      * \brief Search one bubble- or dew-pressure branch.
      *
      * Wilson's \f$K_i^W=Kp_i/p\f$ supplies a pressure at which its saturation
@@ -1468,7 +1501,6 @@ private:
         }
 
         CompVec K = wilsonK_(wilsonKp, p);
-        const auto knownPhaseIdx = bubble ? oilPhaseIdx : gasPhaseIdx;
         auto fs = feedState_(z, temp, eosRegionIdx);
         PressureSearch search(fromAbove);
         constexpr int maxPressureIterations = 200;
@@ -1503,35 +1535,20 @@ private:
             // substitution has actually reached fugacity equality; exhausting
             // the inner loop is a failure, not a solution.
             if (solved->converged && std::abs(sum - 1.0) < boundaryResidualTolerance_) {
-                const CompVec candidateWilsonK = wilsonK_(wilsonKp, p);
                 CompVec incipient;
                 for (int c = 0; c < numComponents; ++c) {
                     incipient[c] = amounts[c] / sum;
                 }
-                const Scalar distance = compositionDistance_(incipient, z);
-                const Scalar direction = volatilityDirection_(incipient, z, candidateWilsonK);
-                // Require a distinct phase, then check known-phase stability:
-                // fugacity equality also admits stationary points inside the
-                // two-phase region, including nearly identical compositions
-                // occupying different EOS roots.
-                // A direct dew iteration can also converge to the bubble
-                // boundary of z (and vice versa).  Classify the incipient
-                // phase by enrichment along the Wilson volatility direction,
-                // as envelope continuation does.  A zero direction is valid
-                // only for a pure-fluid or azeotropic boundary with distinct
-                // roots.
-                const bool directionMatches = std::abs(direction) < directionTolerance_
-                    ? rootsDistinct : (bubble == (direction > 0.0));
-                if ((distance > distinctCompositionDistance_ || rootsDistinct)
-                    && directionMatches) {
-                    const auto stability =
-                        knownPhaseStability_(fs, z, knownPhaseIdx,
-                                             candidateWilsonK, bubble);
-                    if (stability == Stability::Indeterminate) {
-                        return std::nullopt;
-                    }
-                    if (stability == Stability::Stable) {
+                const CompVec wilsonK = wilsonK_(wilsonKp, p);
+                if (isBranchRoot_(z, incipient, wilsonK, bubble, rootsDistinct)) {
+                    const unsigned knownPhaseIdx = bubble ? oilPhaseIdx : gasPhaseIdx;
+                    switch (knownPhaseStability_(fs, z, knownPhaseIdx, wilsonK, bubble)) {
+                    case Stability::Stable:
                         return SaturationPoint{p, incipient};
+                    case Stability::Indeterminate:
+                        return std::nullopt;
+                    case Stability::Unstable:
+                        break;
                     }
                 }
                 // Reject this stationary point and continue searching.

@@ -368,7 +368,7 @@ private:
         constexpr int maxBacktracks = 10;
         const Scalar norm = r.infinity_norm();
         const Scalar stepNorm = step.infinity_norm();
-        Scalar damping = (stepNorm > 0.0) ? std::min(Scalar{1}, Scalar{2} / stepNorm) : Scalar{1};
+        Scalar damping = std::min(Scalar{1}, Scalar{2} / std::max(stepNorm, Scalar{2}));
         for (int backtrack = 0; backtrack < maxBacktracks; ++backtrack) {
             Vector v = u;
             v.axpy(-damping, step);

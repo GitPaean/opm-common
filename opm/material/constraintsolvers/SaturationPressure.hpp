@@ -402,6 +402,83 @@ private:
         Scalar sum;
     };
 
+    // The residual R(u) of stationaryTrial_() at log trial amounts u.
+    class TrialResidual
+    {
+    public:
+        TrialResidual(const FluidState& fs,
+                      const CompVec& z,
+                      const unsigned knownPhase,
+                      const unsigned trialPhase)
+            : z_(z)
+            , trial_(fs)
+            , trialPhase_(trialPhase)
+            , cache_(fs.eosRegionIndex())
+            , target_(0.0)
+        {
+            cache_.updatePhase(fs, knownPhase);
+            for (int c = 0; c < numComponents; ++c) {
+                if (z[c] > 0.0) {
+                    target_[c] = std::log(z[c])
+                        + std::log(FluidSystem::fugacityCoefficient(fs, cache_, knownPhase, c));
+                }
+            }
+        }
+
+        // False when an amount, their sum or a residual is not finite.
+        bool operator()(const Vector& u, Vector& r)
+        {
+            CompVec amounts{};
+            Scalar total = 0.0;
+            for (int c = 0; c < numComponents; ++c) {
+                amounts[c] = z_[c] > 0.0 ? std::exp(u[c]) : Scalar{0};
+                if (z_[c] > 0.0 && !positiveFinite_(amounts[c])) {
+                    return false;
+                }
+                total += amounts[c];
+            }
+            if (!positiveFinite_(total)) {
+                return false;
+            }
+            for (int c = 0; c < numComponents; ++c) {
+                trial_.setMoleFraction(trialPhase_, c, amounts[c] / total);
+            }
+            const int unchanged = cacheInitialized_
+                ? ParameterCache::Temperature | ParameterCache::Pressure : ParameterCache::None;
+            cache_.updatePhase(trial_, trialPhase_, unchanged);
+            cacheInitialized_ = true;
+            for (int c = 0; c < numComponents; ++c) {
+                r[c] = z_[c] > 0.0
+                    ? u[c] + std::log(FluidSystem::fugacityCoefficient(trial_, cache_, trialPhase_, c))
+                        - target_[c]
+                    : u[c];
+                if (!std::isfinite(r[c])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+    private:
+        const CompVec& z_;
+        FluidState trial_;
+        unsigned trialPhase_;
+        ParameterCache cache_;
+        // ln z_i + ln phi_i^known(z)
+        Vector target_;
+        bool cacheInitialized_ = false;
+    };
+
+    static StationaryTrial trialAt_(const TrialStatus status, const CompVec& z, const Vector& u)
+    {
+        StationaryTrial out{status, {}, Scalar{0}};
+        for (int c = 0; c < numComponents; ++c) {
+            out.Y[c] = z[c] > 0.0 ? std::exp(u[c]) : Scalar{0};
+            out.sum += out.Y[c];
+        }
+        return out;
+    }
+
     /*!
      * \brief Apply bounded dominant-eigenvalue extrapolation to a fixed-point
      *        iterate in logarithmic variables.
@@ -431,6 +508,113 @@ private:
         for (int c = 0; c < numComponents; ++c) {
             u[c] += limitLogStep_(remaining * d[c]);
         }
+    }
+
+    // Successive substitution u <- u - R(u), extrapolated by accelerate_()
+    // every accelerationInterval_ passes. If the last pass leaves the region
+    // where R is finite, u falls back to the iterate before it.
+    static TrialStatus substitute_(TrialResidual& residual, Vector& u, const int passes)
+    {
+        Vector r;
+        Vector dPrev(0.0);
+        Vector evaluated = u;
+        for (int iter = 0; iter < passes; ++iter) {
+            if (!residual(u, r)) {
+                return TrialStatus::Failed;
+            }
+            if (r.infinity_norm() < nonlinearTolerance_) {
+                return TrialStatus::Converged;
+            }
+            evaluated = u;
+            Vector d = r;
+            d *= -1.0;
+            u += d;
+            if (iter % accelerationInterval_ == accelerationInterval_ - 1) {
+                accelerate_(u, d, dPrev);
+            }
+            dPrev = d;
+        }
+        if (!residual(u, r)) {
+            u = evaluated;
+        }
+        return TrialStatus::Unconverged;
+    }
+
+    // Forward-difference Jacobian of R at u, where R(u) = r. False when a
+    // perturbed residual is not finite.
+    static bool jacobian_(TrialResidual& residual, const Vector& u, const Vector& r, Matrix& jac)
+    {
+        for (int c = 0; c < numComponents; ++c) {
+            Vector v = u;
+            v[c] += jacobianStep_;
+            Vector perturbed;
+            if (!residual(v, perturbed)) {
+                return false;
+            }
+            for (int row = 0; row < numComponents; ++row) {
+                jac[row][c] = (perturbed[row] - r[row]) / jacobianStep_;
+            }
+        }
+        return true;
+    }
+
+    // Move u along the Newton step, capped at two in the log variables and
+    // halved until it reduces |R|_inf. False, with u unchanged, when no step
+    // does or the Jacobian is singular.
+    static bool dampedNewtonStep_(TrialResidual& residual,
+                                  const Matrix& jac,
+                                  const Vector& r,
+                                  Vector& u)
+    {
+        Vector step;
+        try {
+            jac.solve(step, r);
+        }
+        catch (const Dune::FMatrixError&) {
+            return false;
+        }
+        constexpr int maxBacktracks = 10;
+        const Scalar norm = r.infinity_norm();
+        const Scalar stepNorm = step.infinity_norm();
+        Scalar damping = (stepNorm > 0.0) ? std::min(Scalar{1}, Scalar{2} / stepNorm) : Scalar{1};
+        for (int backtrack = 0; backtrack < maxBacktracks; ++backtrack) {
+            Vector v = u;
+            v.axpy(-damping, step);
+            Vector next;
+            if (residual(v, next) && next.infinity_norm() < norm) {
+                u = v;
+                return true;
+            }
+            damping *= 0.5;
+        }
+        return false;
+    }
+
+    // Newton iterations on R(u) = 0. Where no damped step reduces |R|_inf, a
+    // substitution step limited to ln 2 per component is taken instead.
+    // Returns whether u converged; stops at a non-finite residual or Jacobian.
+    static bool newton_(TrialResidual& residual, Vector& u)
+    {
+        constexpr int maxNewtonIterations = 100;
+        Vector r;
+        for (int iter = 0; iter < maxNewtonIterations; ++iter) {
+            if (!residual(u, r)) {
+                return false;
+            }
+            if (r.infinity_norm() < nonlinearTolerance_) {
+                return true;
+            }
+            Matrix jac(0.0);
+            if (!jacobian_(residual, u, r, jac)) {
+                return false;
+            }
+            if (!dampedNewtonStep_(residual, jac, r, u)) {
+                for (int c = 0; c < numComponents; ++c) {
+                    u[c] -= limitLogStep_(r[c]);
+                }
+            }
+        }
+        return false;
     }
 
     /*!
@@ -477,146 +661,28 @@ private:
                                             const int substitutions)
     {
         const StationaryTrial failed{TrialStatus::Failed, start, Scalar{0}};
-        ParameterCache cache(fs.eosRegionIndex());
-        cache.updatePhase(fs, knownPhase);
-        Vector target(0.0);
+        TrialResidual residual(fs, z, knownPhase, trialPhase);
         Vector u(0.0);
         for (int c = 0; c < numComponents; ++c) {
             if (z[c] > 0.0) {
                 if (!positiveFinite_(start[c])) {
                     return failed;
                 }
-                target[c] = std::log(z[c])
-                    + std::log(FluidSystem::fugacityCoefficient(fs, cache, knownPhase, c));
                 u[c] = std::log(start[c]);
             }
         }
-        auto trial = fs;
-        bool trialCacheInitialized = false;
-        const auto residual = [&z, &trial, trialPhase, &trialCacheInitialized, &cache,
-                               &target = std::as_const(target)](const Vector& v, Vector& r) {
-            CompVec amounts{};
-            Scalar total = 0.0;
-            for (int c = 0; c < numComponents; ++c) {
-                amounts[c] = z[c] > 0.0 ? std::exp(v[c]) : Scalar{0};
-                if (z[c] > 0.0 && !positiveFinite_(amounts[c])) {
-                    return false;
-                }
-                total += amounts[c];
-            }
-            if (!positiveFinite_(total)) {
-                return false;
-            }
-            for (int c = 0; c < numComponents; ++c) {
-                trial.setMoleFraction(trialPhase, c, amounts[c] / total);
-            }
-            const int unchanged = trialCacheInitialized
-                ? ParameterCache::Temperature | ParameterCache::Pressure : ParameterCache::None;
-            cache.updatePhase(trial, trialPhase, unchanged);
-            trialCacheInitialized = true;
-            for (int c = 0; c < numComponents; ++c) {
-                r[c] = z[c] > 0.0
-                    ? v[c] + std::log(FluidSystem::fugacityCoefficient(trial, cache, trialPhase, c))
-                        - target[c]
-                    : v[c];
-                if (!std::isfinite(r[c])) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        const auto result = [&z](const TrialStatus status, const Vector& v) {
-            StationaryTrial out{status, {}, Scalar{0}};
-            for (int c = 0; c < numComponents; ++c) {
-                out.Y[c] = z[c] > 0.0 ? std::exp(v[c]) : Scalar{0};
-                out.sum += out.Y[c];
-            }
-            return out;
-        };
 
-        Vector r;
-        Vector dPrev(0.0);
-        Vector evaluated = u;
-        for (int iter = 0; iter < substitutions; ++iter) {
-            if (!residual(u, r)) {
-                return failed;
-            }
-            if (r.infinity_norm() < nonlinearTolerance_) {
-                return result(TrialStatus::Converged, u);
-            }
-            evaluated = u;
-            Vector d = r;
-            d *= -1.0;
-            u += d;
-            if (iter % accelerationInterval_ == accelerationInterval_ - 1) {
-                accelerate_(u, d, dPrev);
-            }
-            dPrev = d;
-        }
-
-        // The last substitution step can leave the region where the EOS has a
-        // finite residual; fall back to the iterate before it.
-        if (!residual(u, r)) {
-            u = evaluated;
+        switch (substitute_(residual, u, substitutions)) {
+        case TrialStatus::Failed:
+            return failed;
+        case TrialStatus::Converged:
+            return trialAt_(TrialStatus::Converged, z, u);
+        case TrialStatus::Unconverged:
+            break;
         }
         const Vector substituted = u;
-        constexpr int maxNewtonIterations = 100;
-        constexpr int maxBacktracks = 10;
-        for (int iter = 0; iter < maxNewtonIterations; ++iter) {
-            if (!residual(u, r)) {
-                break;
-            }
-            const Scalar norm = r.infinity_norm();
-            if (norm < nonlinearTolerance_) {
-                return result(TrialStatus::Converged, u);
-            }
-
-            Matrix jac(0.0);
-            bool jacobianFinite = true;
-            constexpr Scalar h = jacobianStep_;
-            for (int c = 0; c < numComponents && jacobianFinite; ++c) {
-                Vector v = u;
-                v[c] += h;
-                Vector perturbed;
-                jacobianFinite = residual(v, perturbed);
-                for (int row = 0; row < numComponents; ++row) {
-                    jac[row][c] = (perturbed[row] - r[row]) / h;
-                }
-            }
-            if (!jacobianFinite) {
-                break;
-            }
-            bool accepted = false;
-            Vector step;
-            try {
-                jac.solve(step, r);
-                // Cap the first trial step at two in the log variables.
-                const Scalar stepNorm = step.infinity_norm();
-                Scalar damping = (stepNorm > 0.0)
-                    ? std::min(Scalar{1}, Scalar{2} / stepNorm)
-                    : Scalar{1};
-                for (int backtrack = 0; backtrack < maxBacktracks; ++backtrack) {
-                    Vector v = u;
-                    v.axpy(-damping, step);
-                    Vector next;
-                    if (residual(v, next) && next.infinity_norm() < norm) {
-                        u = v;
-                        accepted = true;
-                        break;
-                    }
-                    damping *= 0.5;
-                }
-            }
-            catch (const Dune::FMatrixError&) {
-                // A singular Newton system leaves the substitution step.
-            }
-            if (!accepted) {
-                for (int c = 0; c < numComponents; ++c) {
-                    u[c] -= limitLogStep_(r[c]);
-                }
-            }
-        }
-        return result(TrialStatus::Unconverged, substituted);
+        return newton_(residual, u) ? trialAt_(TrialStatus::Converged, z, u)
+                                    : trialAt_(TrialStatus::Unconverged, z, substituted);
     }
 
     /*!
@@ -902,6 +968,61 @@ private:
         return std::nullopt;
     }
 
+    // All trace steps are in ln(p). A small initial offset helps the first
+    // trial remain inside the envelope, and limiting the stride reduces the
+    // chance of skipping a narrow boundary as the step doubles.
+    static constexpr Scalar initialWalkStep_ = 0.01;
+    static constexpr Scalar maxWalkStride_ = 0.1;
+
+    // The first point inside the envelope, step away from the seed in
+    // direction dir. The step is halved until a trial lands inside.
+    static std::optional<TracePoint> enterEnvelope_(const EnvelopeTrace& trace,
+                                                    const SaturationPoint& seed,
+                                                    const Scalar dir,
+                                                    Scalar& step)
+    {
+        constexpr int maxSeedRefinements = 20;
+        const Scalar lnpSeed = std::log(seed.pressure);
+        for (int refine = 0; refine < maxSeedRefinements; ++refine) {
+            auto entry = envelopeResidual_(trace, lnpSeed + dir * step, seed.incipient);
+            if (entry && entry->f > boundaryResidualTolerance_) {
+                return entry;
+            }
+            step *= 0.5;
+        }
+        return std::nullopt;
+    }
+
+    // Walk from inside in direction dir, doubling the step up to
+    // maxWalkStride_ after each inside point and halving it after a failed
+    // trial, and return the first point outside. Returns nothing when the
+    // step falls below boundaryPressureTolerance_, with the walk stalled at
+    // inside, or when budget runs out.
+    static std::optional<TracePoint> walk_(const EnvelopeTrace& trace,
+                                           const Scalar dir,
+                                           int& budget,
+                                           TracePoint& inside,
+                                           Scalar& step)
+    {
+        while (budget > 0) {
+            --budget;
+            const auto next = envelopeResidual_(trace, inside.lnp + dir * step, inside.Y);
+            if (!next) {
+                step *= 0.5;
+                if (step < boundaryPressureTolerance_) {
+                    return std::nullopt;
+                }
+                continue;
+            }
+            if (next->f <= 0.0) {
+                return next;
+            }
+            inside = *next;
+            step = std::min(maxWalkStride_, Scalar{2} * step);
+        }
+        return std::nullopt;
+    }
+
     /*!
      * \brief Follow a connected two-phase interval from one known boundary to
      *        the other.
@@ -950,63 +1071,35 @@ private:
             return boundary->bubble ? seed : boundary->point;
         };
 
-        // All steps are in ln(p). A small initial offset helps the first
-        // trial remain inside the envelope, and limiting the stride reduces
-        // the chance of skipping a narrow boundary as the step doubles.
-        constexpr Scalar initialWalkStep = 0.01;
-        constexpr Scalar maxWalkStride = 0.1;
-        constexpr int maxSeedRefinements = 20;
-        // With the 0.1 maximum step, 400 steps can span 40 units in ln(p),
-        // including a high-pressure seed and a sub-bar dew point.
-        constexpr int maxWalkSteps = 400;
         const Scalar dir = fromBubble ? Scalar{-1} : Scalar{1};
-        const Scalar lnpSeed = std::log(seed.pressure);
-
-        // Halve the seed offset until a trial lands inside the envelope.
-        Scalar step = initialWalkStep;
-        std::optional<TracePoint> entry;
-        for (int refine = 0; refine < maxSeedRefinements; ++refine) {
-            entry = envelopeResidual_(trace, lnpSeed + dir * step, seed.incipient);
-            if (entry && entry->f > boundaryResidualTolerance_) {
-                break;
-            }
-            entry.reset();
-            step *= 0.5;
-        }
+        Scalar step = initialWalkStep_;
+        const auto entry = enterEnvelope_(trace, seed, dir, step);
         if (!entry) {
             return std::nullopt;
         }
 
+        // With the 0.1 maximum step, 400 steps can span 40 units in ln(p),
+        // including a high-pressure seed and a sub-bar dew point.
+        int budget = 400;
         TracePoint inside = *entry;
-        std::optional<TracePoint> outside;
-        for (int iter = 0; iter < maxWalkSteps && !outside; ++iter) {
-            auto next = envelopeResidual_(trace, inside.lnp + dir * step, inside.Y);
+        auto outside = walk_(trace, dir, budget, inside, step);
+        while (!outside && step < boundaryPressureTolerance_) {
+            if (std::abs(inside.f) < boundaryResidualTolerance_) {
+                if (auto point = dewPointAt(inside)) {
+                    return point;
+                }
+            }
+            const auto next = probePastGap_(trace, inside, dir);
             if (!next) {
-                step *= 0.5;
-                if (step >= boundaryPressureTolerance_) {
-                    continue;
-                }
-                if (std::abs(inside.f) < boundaryResidualTolerance_) {
-                    if (auto point = dewPointAt(inside)) {
-                        return point;
-                    }
-                }
-                next = probePastGap_(trace, inside, dir);
-                if (!next) {
-                    return std::nullopt;
-                }
-                if (next->f > 0.0) {
-                    inside = *next;
-                    step = initialWalkStep;
-                    continue;
-                }
+                return std::nullopt;
             }
             if (next->f <= 0.0) {
                 outside = next;
             }
             else {
                 inside = *next;
-                step = std::min(maxWalkStride, Scalar{2} * step);
+                step = initialWalkStep_;
+                outside = walk_(trace, dir, budget, inside, step);
             }
         }
         if (!outside) {
@@ -1176,6 +1269,30 @@ private:
     };
 
     /*!
+     * \brief The pressure at which Wilson's \f$K_i^W=Kp_i/p\f$ has a
+     *        saturation sum of one:
+     * \f[
+     *     p_0^b=\sum_i z_iKp_i,
+     *     \qquad
+     *     p_0^d=\left(\sum_i\frac{z_i}{Kp_i}\right)^{-1}.
+     * \f]
+     */
+    static Scalar wilsonPressure_(const CompVec& z, const CompVec& Kp, const bool dew)
+    {
+        Scalar p = 0.0;
+        if (dew) {
+            for (int c = 0; c < numComponents; ++c) {
+                p += z[c] / Kp[c];
+            }
+            return 1.0 / p;
+        }
+        for (int c = 0; c < numComponents; ++c) {
+            p += z[c] * Kp[c];
+        }
+        return p;
+    }
+
+    /*!
      * \brief Whether a converged \f$S=1\f$ state of a branch search is a root
      *        of the searched branch.
      *
@@ -1205,15 +1322,9 @@ private:
     /*!
      * \brief Search one bubble- or dew-pressure branch.
      *
-     * Wilson's \f$K_i^W=Kp_i/p\f$ supplies a pressure at which its saturation
-     * sum is one:
-     * \f[
-     *     p_0^b=\sum_i z_iKp_i,
-     *     \qquad
-     *     p_0^d=\left(\sum_i\frac{z_i}{Kp_i}\right)^{-1}.
-     * \f]
-     * Bubble and upper-dew searches move down from the high-pressure estimate;
-     * the lower-dew search moves upward from \f$p_0^d\f$.
+     * Bubble and upper-dew searches move down from wilsonPressure_()'s
+     * bubble estimate; the lower-dew search moves upward from its dew
+     * estimate.
      *
      * At each pressure stationaryTrial_() solves fugacity equality for the
      * incipient amounts \f$Y_i\f$, \f$K_iz_i\f$ or \f$z_i/K_i\f$. Once it
@@ -1245,25 +1356,19 @@ private:
         const bool bubble = (mode == Mode::Bubble);
         const bool fromAbove = (mode != Mode::DewLower);
 
-        Scalar p = 0.0;
-        if (mode == Mode::DewLower) {
-            for (int c = 0; c < numComponents; ++c) {
-                p += z[c] / wilsonKp[c];
-            }
-            p = 1.0 / p;
-        }
-        else {
-            for (int c = 0; c < numComponents; ++c) {
-                p += z[c] * wilsonKp[c];
-            }
-        }
-
+        Scalar p = wilsonPressure_(z, wilsonKp, mode == Mode::DewLower);
         const auto knownPhaseIdx = bubble ? oilPhaseIdx : gasPhaseIdx;
         const auto incipientPhaseIdx = bubble ? gasPhaseIdx : oilPhaseIdx;
         // The incipient amounts carry over to the next pressure.
         CompVec Y = trialAmounts_(wilsonK_(wilsonKp, p), z, bubble);
         auto fs = feedState_(z, temp, eosRegionIdx);
         PressureSearch search(fromAbove);
+        // A trivial trial and a rejected root are outside without a residual.
+        const auto rejectPressure = [&] {
+            search.markOutside(p);
+            p = search.bisectOrScan(p);
+            Y = trialAmounts_(wilsonK_(wilsonKp, p), z, bubble);
+        };
         constexpr int maxPressureIterations = 200;
         for (int outer = 0; outer < maxPressureIterations; ++outer) {
             if (!positiveFinite_(p)) {
@@ -1279,11 +1384,8 @@ private:
             const bool converged = trial.status == TrialStatus::Converged;
             const bool rootsDistinct = converged && rootsDistinctAtComposition_(fs, z);
 
-            // A converged trivial trial is outside without a residual.
             if (converged && isTrivial_(Y, z) && !rootsDistinct) {
-                search.markOutside(p);
-                p = search.bisectOrScan(p);
-                Y = trialAmounts_(wilsonK_(wilsonKp, p), z, bubble);
+                rejectPressure();
                 continue;
             }
 
@@ -1308,9 +1410,7 @@ private:
                         break;
                     }
                 }
-                search.markOutside(p);
-                p = search.bisectOrScan(p);
-                Y = trialAmounts_(wilsonK_(wilsonKp, p), z, bubble);
+                rejectPressure();
                 continue;
             }
 

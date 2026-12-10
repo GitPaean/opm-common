@@ -2018,3 +2018,175 @@ BOOST_AUTO_TEST_CASE(MSW_Branch_With_Fork)
     // segments are on branch 1.
     checkMSWRestartRoundTrip(1, 2, 2, 3);
 }
+
+// ---------------------------------------------------------------------
+
+namespace {
+    // THERMAL run with an open gas injector, a shut water injector and a
+    // producer.  WTEMP is set at report step 0.  If 'restart' is true, the
+    // run is restarted from report step 1 of case THERMAL-WELLS, which
+    // skips WTEMP.
+    std::string thermalWellsDeck(const bool restart)
+    {
+        return std::string { R"(RUNSPEC
+OIL
+GAS
+WATER
+DISGAS
+THERMAL
+FIELD
+DIMENS
+ 3 1 1 /
+WELLDIMS
+ 3 1 1 3 /
+START
+ 1 JAN 2015 /
+UNIFIN
+UNIFOUT
+GRID
+DXV
+ 3*100.0 /
+DYV
+ 100.0 /
+DZV
+ 10.0 /
+DEPTHZ
+ 8*8000.0 /
+EQUALS
+  PORO  0.2 /
+  PERMX 100 /
+  PERMY 100 /
+  PERMZ 10 /
+/
+)" } + (restart ? R"(SOLUTION
+RESTART
+ 'THERMAL-WELLS' 1 /
+)" : "") + R"(SCHEDULE
+)" + (restart ? "SKIPREST\n" : "") + R"(RPTRST
+ BASIC=2 /
+WELSPECS
+ 'PROD' 'G1' 3 1 1* 'OIL' /
+ 'INJ'  'G1' 1 1 1* 'GAS' /
+ 'INJW' 'G1' 2 1 1* 'WATER' /
+/
+COMPDAT
+ 'PROD' 3 1 1 1 'OPEN' /
+ 'INJ'  1 1 1 1 'OPEN' /
+ 'INJW' 2 1 1 1 'OPEN' /
+/
+WCONPROD
+ 'PROD' 'OPEN' 'ORAT' 20000 4* 1000 /
+/
+WCONINJE
+ 'INJ'  'GAS'   'OPEN' 'RATE' 100000 1* 9014 /
+ 'INJW' 'WATER' 'SHUT' 'RATE'   1000 1* 9014 /
+/
+WTEMP
+ 'INJ'  200 /
+ 'INJW' 150 /
+/
+DATES        -- 1
+ 1 FEB 2015 /
+/
+DATES        -- 2
+ 1 MAR 2015 /
+/
+END
+)";
+    }
+} // Anonymous namespace
+
+BOOST_AUTO_TEST_CASE(Thermal_Injection_Temperature_And_Heat_Totals)
+{
+    const auto cse = CaseIO { thermalWellsDeck(false), "THERMAL-WELLS" };
+
+    WorkArea test_area { "thermal_wells_restart" };
+
+    {
+        auto writer = EclipseIO {
+            cse.es, cse.es.getInputGrid(), cse.sched, cse.sumcfg
+        };
+
+        // Summary values in output units, as the simulator reports them.
+        // The shut injector reports no injection temperature.
+        auto st = SummaryState { TimeService::now(), 0.0 };
+        st.update_well_var("INJ" , "WTICHEA", 200.0);
+        st.update_well_var("INJW", "WTICHEA", 0.0);
+        st.update_well_var("INJ" , "WTITHEA", 1.25e9);
+        st.update_well_var("PROD", "WTPTHEA", 2.5e8);
+        st.update_group_var("G1", "GTITHEA", 1.25e9);
+        st.update_group_var("G1", "GTPTHEA", 2.5e8);
+        st.update("FTITHEA", 1.25e9);
+        st.update("FTPTHEA", 2.5e8);
+
+        auto xr = data::Solution{};
+        xr.insert("PRESSURE", UnitSystem::measure::pressure,
+                  std::vector<double>(3, 200.0*unit::barsa),
+                  data::TargetType::RESTART_SOLUTION);
+        xr.insert("SWAT", UnitSystem::measure::identity,
+                  std::vector<double>(3, 0.25),
+                  data::TargetType::RESTART_SOLUTION);
+
+        writer.writeTimeStep(Action::State{},
+                             WellTestState{},
+                             st, UDQState{},
+                             /* report_step = */   1,
+                             /* isSubstep = */     false,
+                             /* seconds_elapsed */ 31 * unit::day,
+                             RestartValue { xr, data::Wells{}, {}, {} });
+    }
+
+    // Wells loaded from the restart file keep their injection temperature,
+    // also when shut.  The restart file stores it in single precision.
+    {
+        const auto rstDeck = Parser{}.parseString(thermalWellsDeck(true));
+        const auto rstES = EclipseState { rstDeck };
+
+        auto rstView = std::make_shared<EclIO::RestartFileView>
+            (std::make_shared<EclIO::ERst>("THERMAL-WELLS.UNRST"), 1);
+
+        auto rstState = RestartIO::RstState::load(std::move(rstView),
+                                                  rstES.runspec(), Parser{});
+
+        const auto rstSched = Schedule {
+            rstDeck, rstES, std::make_shared<Python>(),
+            /* lowActionParsingStrictness = */ false,
+            /* slave_mode = */ false, /* keepKeywords = */ true,
+            /* output_interval = */ {}, &rstState
+        };
+
+        for (const auto* wname : { "INJ", "INJW" }) {
+            const auto& well = rstSched[1].wells(wname);
+
+            BOOST_CHECK_MESSAGE(well.hasInjTemperature(),
+                                "Well '" << wname << "' must have an "
+                                "injection temperature after restart");
+
+            if (well.hasInjTemperature()) {
+                BOOST_TEST_MESSAGE("Well " << wname);
+                BOOST_CHECK_CLOSE(well.inj_temperature(),
+                                  cse.sched[1].wells(wname).inj_temperature(), 1.0e-5);
+            }
+        }
+    }
+
+    // Heat totals are restored to the summary state.
+    {
+        auto action_state = Action::State{};
+        auto rstSumState = SummaryState { TimeService::now(), 0.0 };
+
+        RestartIO::load("THERMAL-WELLS.UNRST", 1, action_state, rstSumState,
+                        /* solution_keys = */ {
+                            RestartKey("SWAT", UnitSystem::measure::identity),
+                        },
+                        cse.es, cse.es.getInputGrid(), cse.sched,
+                        /* extra_keys = */ {});
+
+        BOOST_CHECK_CLOSE(rstSumState.get_well_var("INJ" , "WTITHEA"), 1.25e9, 1.0e-10);
+        BOOST_CHECK_CLOSE(rstSumState.get_well_var("PROD", "WTPTHEA"), 2.5e8, 1.0e-10);
+        BOOST_CHECK_CLOSE(rstSumState.get_group_var("G1", "GTITHEA"), 1.25e9, 1.0e-10);
+        BOOST_CHECK_CLOSE(rstSumState.get_group_var("G1", "GTPTHEA"), 2.5e8, 1.0e-10);
+        BOOST_CHECK_CLOSE(rstSumState.get("FTITHEA"), 1.25e9, 1.0e-10);
+        BOOST_CHECK_CLOSE(rstSumState.get("FTPTHEA"), 2.5e8, 1.0e-10);
+    }
+}

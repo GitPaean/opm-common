@@ -1646,15 +1646,17 @@ namespace XGrp {
                           const Opm::Group&        group,
                           XGroupArray&             xGroup)
     {
-        if (tracers.empty() && !runspec.temp()) {
+        const auto isTemp = runspec.phases().active(Opm::Phase::ENERGY);
+
+        if (tracers.empty() && !isTemp) {
             return;
         }
 
-        const auto numTracerElems = [&runspec, &tracers]()
+        const auto numTracerElems = [isTemp, &runspec, &tracers]()
         {
             const auto& t = runspec.tracers();
 
-            return t.water_tracers() + (runspec.temp() ? 1 : 0)
+            return t.water_tracers() + (isTemp ? 1 : 0)
                 + (1 + tracers.supportsSolutionGasTracer())  * t.gas_tracers()
                 + (1 + tracers.supportsVaporisedOilTracer()) * t.oil_tracers();
         }();
@@ -1679,7 +1681,7 @@ namespace XGrp {
 
         // 1. Injection rates.
         assignTracerRates(/* injection = */ true,
-                          runspec.temp(),
+                          isTemp,
                           gname,
                           tracers,
                           smry,
@@ -1687,7 +1689,7 @@ namespace XGrp {
 
         // 2. Production rates.
         assignTracerRates(/* injection = */ false,
-                          runspec.temp(),
+                          isTemp,
                           gname,
                           tracers,
                           smry,
@@ -1695,7 +1697,7 @@ namespace XGrp {
 
         // 3. Cumulative injection volume.
         assignTracerCumulatives(/* injection = */ true,
-                                runspec.temp(),
+                                isTemp,
                                 gname,
                                 tracers,
                                 smry,
@@ -1703,7 +1705,7 @@ namespace XGrp {
 
         // 4. Cumulative production volume.
         assignTracerCumulatives(/* injection = */ false,
-                                runspec.temp(),
+                                isTemp,
                                 gname,
                                 tracers,
                                 smry,

@@ -104,7 +104,7 @@ namespace {
             : numTracers(rspec.tracers().water_tracers()
                          + rspec.tracers().oil_tracers()
                          + rspec.tracers().gas_tracers()
-                         + (rspec.temp() ? 1 : 0))
+                         + (rspec.phases().active(Opm::Phase::ENERGY) ? 1 : 0))
             , numTracerElems(numTracers)
         {
             if (simConfig.hasDISGAS()) {

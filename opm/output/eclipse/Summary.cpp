@@ -363,7 +363,7 @@ namespace {
             std::ranges::transform(extra_vectors, std::back_inserter(entities), toNode);
         };
 
-        auto makeTracerEntities = [isTemp = sched.runspec().temp(),
+        auto makeTracerEntities = [isTemp = sched.runspec().phases().active(Opm::Phase::ENERGY),
                                    &entities, &trConfig]
             (const char                        kwpref,
              const Cat                         cat,

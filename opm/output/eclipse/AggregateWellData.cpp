@@ -1295,23 +1295,34 @@ namespace {
             sWell[Ix::VfpBhpScalingFact] = options.getPLossScalingFactor();
         }
 
-        template <class SWellArray>
-        void assignTracerData(const Opm::TracerConfig& tracers,
+        template <class SWProp, class SWellArray>
+        void assignTracerData(const Opm::Well&         well,
+                              const Opm::TracerConfig& tracers,
                               const Opm::SummaryState& smry,
-                              const std::string&       wname,
-                              SWellArray&              sWell,
-                              const bool               isTemp = false)
+                              const bool               isTemp,
+                              SWProp&&                 swprop,
+                              SWellArray&              sWell)
         {
+            using M = ::Opm::UnitSystem::measure;
+
             auto output_index = static_cast<std::size_t>(VI::SWell::index::TracerOffset);
 
+            const auto& wname = well.name();
             const auto conc = [&smry, &wname](const std::string& tname)
             {
                 return smry.get_well_var(wname, fmt::format("WTIC{}", tname), 0.0);
             };
 
-            // Temperature tracer is first, if present
+            // Temperature tracer is first, if present.  Prefer an injector's
+            // own injection temperature (WTEMP), which unlike the reported
+            // one (WTICHEA) holds also while the well is shut or stopped.
             if (isTemp) {
-                sWell[output_index++] = conc("HEA");
+                if (well.isInjector() && well.hasInjTemperature()) {
+                    sWell[output_index++] = swprop(M::temperature, well.inj_temperature());
+                }
+                else {
+                    sWell[output_index++] = conc("HEA");
+                }
             }
 
             const auto dgas = tracers.supportsSolutionGasTracer();
@@ -1378,7 +1389,9 @@ namespace {
             assignEconomicLimits(well, swprop, sWell);
             assignWellTest(well.name(), sched, wtest_state, sim_step, swprop, sWell);
 
-            assignTracerData(tracers, smry, well.name(), sWell, sched.runspec().temp());
+            assignTracerData(well, tracers, smry,
+                             sched.runspec().phases().active(Opm::Phase::ENERGY),
+                             swprop, sWell);
             assignBhpVfpAdjustment(well, swprop, sWell);
         }
     } // SWell
@@ -1704,15 +1717,17 @@ namespace {
         {
             using Ix = ::Opm::RestartIO::Helpers::VectorItems::XWell::index;
 
-            if (tracers.empty() && !runspec.temp()) {
+            const auto isTemp = runspec.phases().active(Opm::Phase::ENERGY);
+
+            if (tracers.empty() && !isTemp) {
                 return;
             }
 
-            const auto numTracerElems = [&runspec, &tracers]()
+            const auto numTracerElems = [isTemp, &runspec, &tracers]()
             {
                 const auto& t = runspec.tracers();
 
-                return t.water_tracers() + (runspec.temp() ? 1 : 0)
+                return t.water_tracers() + (isTemp ? 1 : 0)
                      + (1 + tracers.supportsSolutionGasTracer()) * t.gas_tracers()
                      + (1 + tracers.supportsVaporisedOilTracer()) * t.oil_tracers();
             }();
@@ -1732,20 +1747,20 @@ namespace {
             auto qtyIndex = std::size_t{0};
 
             // Flow rates.
-            assignTracerRates(well.isInjector(), runspec.temp(), wname, tracers, smry,
+            assignTracerRates(well.isInjector(), isTemp, wname, tracers, smry,
                               tracerElems.subspan(qtyIndex++ * numTracerElems, numTracerElems));
 
             // Cumulative production volume.
-            assignTracerCumulatives(/* injection = */ false, runspec.temp(), wname, tracers, smry,
+            assignTracerCumulatives(/* injection = */ false, isTemp, wname, tracers, smry,
                                     tracerElems.subspan(qtyIndex++ * numTracerElems, numTracerElems));
 
             // Cumulative injection volume.
-            assignTracerCumulatives(/* injection = */ true, runspec.temp(), wname, tracers, smry,
+            assignTracerCumulatives(/* injection = */ true, isTemp, wname, tracers, smry,
                                     tracerElems.subspan(qtyIndex++ * numTracerElems, numTracerElems));
 
             // Tracer concentrations (twice)
             for (auto i = 0; i < 2; ++i) {
-                assignTracerConcentration(well.isInjector(), runspec.temp(), wname, tracers, smry,
+                assignTracerConcentration(well.isInjector(), isTemp, wname, tracers, smry,
                                           tracerElems.subspan(qtyIndex++ * numTracerElems, numTracerElems));
             }
         }

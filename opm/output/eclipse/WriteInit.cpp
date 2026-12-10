@@ -289,7 +289,8 @@ namespace {
         const auto& hystPar = rspec.hysterPar();
 
         const auto lh = ::Opm::RestartIO::LogiHEAD{}
-            .variousParam(false, false, wsd.maxSegmentedWells(), hystPar.active(), rspec.temp())
+            .variousParam(false, false, wsd.maxSegmentedWells(), hystPar.active(),
+                          rspec.phases().active(::Opm::Phase::ENERGY))
             .pvtModel(pvtFlags(rspec, es.getTableManager()))
             .saturationFunction(satfuncFlags(rspec))
             .dualPorosity(rspec.porosityModel().dualContinuum())

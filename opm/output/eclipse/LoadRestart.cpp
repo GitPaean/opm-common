@@ -38,6 +38,7 @@
 #include <opm/output/eclipse/VectorItems/doubhead.hpp>
 #include <opm/output/eclipse/VectorItems/group.hpp>
 #include <opm/output/eclipse/VectorItems/intehead.hpp>
+#include <opm/output/eclipse/VectorItems/logihead.hpp>
 #include <opm/output/eclipse/VectorItems/msw.hpp>
 #include <opm/output/eclipse/VectorItems/well.hpp>
 
@@ -1705,8 +1706,13 @@ namespace {
     {
         const auto  sim_step    = rst_view->simStep();
         const auto& intehead    = rst_view->intehead();
-        const auto  isTemp      = schedule.runspec().temp();
         const auto& tracer_dims = schedule.runspec().tracers();
+
+        // Whether the file stores temperature as the first tracer, as
+        // RstWell reads it.  Older files of THERMAL runs do not.
+        const auto& logihead = rst_view->logihead();
+        const auto  isTemp   = logihead[VI::logihead::HasTemp]
+            || logihead[VI::logihead::HasTemp2];
 
         smry.update_elapsed(schedule.seconds(rst_view->reportStep()));
 

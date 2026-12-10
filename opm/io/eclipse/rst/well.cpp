@@ -221,8 +221,8 @@ Opm::RestartIO::RstWell::RstWell(const UnitSystem&  unit_system,
         auto tracer_index = std::size_t{0};
 
         if (header.has_temperature) {
-            // If the TEMP option is active, the temperature is
-            // the first tracer "concentration".
+            // In runs with temperature (TEMP, THERMAL), the injection
+            // temperature is the first tracer "concentration".
             this->inj_temperature = unit_system
                 .to_si(M::temperature, tracerData[tracer_index++]);
         }

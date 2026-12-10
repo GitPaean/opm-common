@@ -53,7 +53,8 @@ namespace {
               tabMgr.getPvcdoTable().empty());
 
         return Opm::RestartIO::LogiHEAD{}
-            .variousParam(false, false, wsd.maxSegmentedWells(), hystPar.active(), rspec.temp())
+            .variousParam(false, false, wsd.maxSegmentedWells(), hystPar.active(),
+                          phases.active(::Opm::Phase::ENERGY))
             .pvtModel(pvt)
             .network(rspec.networkDimensions().maxNONodes())
             .dualPorosity(rspec.porosityModel().dualContinuum())
